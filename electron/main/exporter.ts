@@ -459,14 +459,16 @@ export class ScreenExporter {
     const targetH = Math.max(1, Math.round(screen.height * scale))
 
     win.setContentSize(targetW, targetH)
+    win.webContents.setZoomFactor(1)
     await Promise.race([
       win.loadURL(toRawScreenUrl(screen.url)).catch(() => {}),
       new Promise<void>((resolve) => setTimeout(resolve, 4000)),
     ])
     win.webContents.setZoomFactor(scale)
 
-    await win.webContents.executeJavaScript(
-      `(async () => {
+    try {
+      await win.webContents.executeJavaScript(
+        `(async () => {
         if (document.fonts && document.fonts.ready) {
           await Promise.race([
             document.fonts.ready.catch(() => {}),
@@ -476,53 +478,58 @@ export class ScreenExporter {
         await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
         await new Promise((r) => setTimeout(r, 60));
       })()`,
-    )
-
-    if (options.format === 'svg') {
-      const pfx = `${makeSafeScreenFileSlug(screen).replace(/[^a-zA-Z0-9_-]/g, '')}-`
-      let svgStr = String(
-        await win.webContents.executeJavaScript(
-          `${DOM_TO_SVG_SCRIPT}(${screen.width}, ${screen.height}, ${JSON.stringify(options.matFontB64 ?? '')}, ${JSON.stringify(pfx)})`,
-        ),
       )
 
-      if (options.clip && options.clip.width > 0 && options.clip.height > 0) {
-        const cx = Number(options.clip.x).toFixed(2)
-        const cy = Number(options.clip.y).toFixed(2)
-        const cw = Number(options.clip.width).toFixed(2)
-        const ch = Number(options.clip.height).toFixed(2)
-        svgStr = svgStr
-          .replace(
-            /width="[^"]+" height="[^"]+" viewBox="[^"]+"/,
-            `width="${cw}" height="${ch}" viewBox="${cx} ${cy} ${cw} ${ch}"`,
-          )
-          .replace(
-            new RegExp(
-              `<clipPath id="${pfx}root-clip"><rect x="0" y="0" width="[^"]+" height="[^"]+"\\/><\\/clipPath>`,
-            ),
-            `<clipPath id="${pfx}root-clip"><rect x="${cx}" y="${cy}" width="${cw}" height="${ch}"/></clipPath>`,
-          )
+      if (options.format === 'svg') {
+        const pfx = `${makeSafeScreenFileSlug(screen).replace(/[^a-zA-Z0-9_-]/g, '')}-`
+        let svgStr = String(
+          await win.webContents.executeJavaScript(
+            `${DOM_TO_SVG_SCRIPT}(${screen.width}, ${screen.height}, ${JSON.stringify(options.matFontB64 ?? '')}, ${JSON.stringify(pfx)})`,
+          ),
+        )
+
+        if (options.clip && options.clip.width > 0 && options.clip.height > 0) {
+          const cx = Number(options.clip.x).toFixed(2)
+          const cy = Number(options.clip.y).toFixed(2)
+          const cw = Number(options.clip.width).toFixed(2)
+          const ch = Number(options.clip.height).toFixed(2)
+          svgStr = svgStr
+            .replace(
+              /width="[^"]+" height="[^"]+" viewBox="[^"]+"/,
+              `width="${cw}" height="${ch}" viewBox="${cx} ${cy} ${cw} ${ch}"`,
+            )
+            .replace(
+              new RegExp(
+                `<clipPath id="${pfx}root-clip"><rect x="0" y="0" width="[^"]+" height="[^"]+"\\/><\\/clipPath>`,
+              ),
+              `<clipPath id="${pfx}root-clip"><rect x="${cx}" y="${cy}" width="${cw}" height="${ch}"/></clipPath>`,
+            )
+        }
+        return Buffer.from(svgStr, 'utf8')
       }
-      return Buffer.from(svgStr, 'utf8')
+
+      const captureRect =
+        options.clip && options.clip.width > 0 && options.clip.height > 0
+          ? {
+              x: Math.max(0, Math.round(options.clip.x * scale)),
+              y: Math.max(0, Math.round(options.clip.y * scale)),
+              width: Math.max(1, Math.min(targetW, Math.round(options.clip.width * scale))),
+              height: Math.max(1, Math.min(targetH, Math.round(options.clip.height * scale))),
+            }
+          : {
+              x: 0,
+              y: 0,
+              width: targetW,
+              height: targetH,
+            }
+
+      const image = await win.webContents.capturePage(captureRect)
+      return options.format === 'jpg' ? image.toJPEG(94) : image.toPNG()
+    } finally {
+      if (!win.isDestroyed()) {
+        win.webContents.setZoomFactor(1)
+      }
     }
-
-    const captureRect =
-      options.clip && options.clip.width > 0 && options.clip.height > 0
-        ? {
-            x: Math.max(0, Math.round(options.clip.x * scale)),
-            y: Math.max(0, Math.round(options.clip.y * scale)),
-            width: Math.max(1, Math.min(targetW, Math.round(options.clip.width * scale))),
-            height: Math.max(1, Math.min(targetH, Math.round(options.clip.height * scale))),
-          }
-        : {
-            x: 0,
-            y: 0,
-            width: targetW,
-            height: targetH,
-          }
-
-    const image = await win.webContents.capturePage(captureRect)
-    return options.format === 'jpg' ? image.toJPEG(94) : image.toPNG()
   }
 
   async renderSingle(

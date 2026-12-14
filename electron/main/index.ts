@@ -106,11 +106,52 @@ async function createMainWindow(
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      zoomFactor: 1.0,
     },
   })
 
   // Assign mainWindow before loadURL so early startup IPC calls from the renderer pass assertMainFrameCaller
   mainWindow = win
+
+  // Lock Electron shell zoom strictly at 100% so persisted HostZoomMap entries,
+  // Ctrl+Plus/Minus/Wheel, or trackpad pinch gestures never rescale the app chrome.
+  const resetShellZoom = (force = false) => {
+    if (win.isDestroyed()) return
+    const wc = win.webContents
+    if (force || wc.getZoomLevel() !== 0) {
+      wc.setZoomLevel(0)
+    }
+    if (force || Math.abs(wc.getZoomFactor() - 1) > 0.001) {
+      wc.setZoomFactor(1)
+    }
+    void wc.setVisualZoomLevelLimits(1, 1).catch(() => {})
+  }
+  resetShellZoom(true)
+  win.webContents.on('dom-ready', () => resetShellZoom(true))
+  win.webContents.on('did-finish-load', () => resetShellZoom(true))
+  win.webContents.on('did-navigate', () => resetShellZoom(true))
+  win.webContents.on('did-navigate-in-page', () => resetShellZoom(true))
+  win.webContents.on('zoom-changed', () => resetShellZoom(false))
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || !(input.control || input.meta) || input.alt) return
+    const key = input.key.toLowerCase()
+    const code = input.code
+    if (
+      key === '+' ||
+      key === '=' ||
+      key === '-' ||
+      key === '_' ||
+      key === '0' ||
+      code === 'Equal' ||
+      code === 'Minus' ||
+      code === 'Digit0' ||
+      code === 'NumpadAdd' ||
+      code === 'NumpadSubtract' ||
+      code === 'Numpad0'
+    ) {
+      event.preventDefault()
+    }
+  })
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 

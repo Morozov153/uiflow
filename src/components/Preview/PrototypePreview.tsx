@@ -271,7 +271,7 @@ export function PrototypePreview({
           {onCopyScreenshot && (
             <button
               type="button"
-              className="btn-secondary"
+              className="uf-btn-secondary"
               disabled={isCopying}
               onClick={() => onCopyScreenshot(currentScreen.id)}
             >

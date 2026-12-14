@@ -3410,8 +3410,21 @@ html.is-window-resizing *::after {
   -webkit-app-region: no-drag;
 }
 
+.preview-nav-group {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.preview-screen-select {
+  min-width: 0;
+  flex: 0 1 340px;
+  width: 100%;
+  text-overflow: ellipsis;
+}
+
 .preview-controls-group {
   height: 100%;
+  flex-shrink: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
