@@ -51,6 +51,7 @@ function loadAppIcon(): Electron.NativeImage | undefined {
 }
 
 let mainWindow: BrowserWindow | null = null
+let settingsStoreRef: SettingsStore | null = null
 let workspaceServer: WorkspaceServer | null = null
 let watcher: ProjectWatcher | null = null
 let runtimeHeartbeat: RuntimeHeartbeat | null = null
@@ -186,15 +187,31 @@ async function createMainWindow(
   win.on('maximize', () => notifyMaximized(true))
   win.on('unmaximize', () => notifyMaximized(false))
 
-  win.once('ready-to-show', () => {
-    if (!isSmokeTest) {
-      win.show()
-    }
+  const showMainWindow = () => {
+    if (isSmokeTest || win.isDestroyed() || win.isVisible()) return
+    win.show()
+  }
+
+  win.once('ready-to-show', showMainWindow)
+  win.webContents.once('did-finish-load', () => {
+    setTimeout(showMainWindow, 250)
   })
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null
+      // Destroy hidden offscreen windows (e.g. BackgroundAuditService) so Electron never stays
+      // alive as a windowless zombie holding the single-instance lock after the user closes UIFlow.
+      runtimeHeartbeat?.stopSync()
+      void auditService?.stop()
+      for (const extraWin of BrowserWindow.getAllWindows()) {
+        if (!extraWin.isDestroyed()) {
+          extraWin.destroy()
+        }
+      }
+      if (process.platform !== 'darwin') {
+        app.quit()
+      }
     }
   })
 
@@ -286,21 +303,35 @@ if (!gotSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (!mainWindow.isVisible()) mainWindow.show()
       if (mainWindow.isMinimized()) mainWindow.restore()
       mainWindow.focus()
+      return
+    }
+    if (settingsStoreRef) {
+      void settingsStoreRef
+        .getSettings()
+        .then(async (latestSettings) => {
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            mainWindow = await createMainWindow(latestSettings.theme, latestSettings.locale)
+          }
+        })
+        .catch(() => {})
     }
   })
 
-  app.whenReady().then(async () => {
-    Menu.setApplicationMenu(null)
+  app.whenReady()
+    .then(async () => {
+      Menu.setApplicationMenu(null)
 
-    const userDataDir =
-      process.env.UIFLOW_SMOKE_TEST === '1'
-        ? path.join(os.tmpdir(), `uiflow-smoke-userdata-${Date.now()}`)
-        : app.getPath('userData')
-    const settingsStore = new SettingsStore(userDataDir)
-    const initialSettings = await settingsStore.getSettings()
+      const userDataDir =
+        process.env.UIFLOW_SMOKE_TEST === '1'
+          ? path.join(os.tmpdir(), `uiflow-smoke-userdata-${Date.now()}`)
+          : app.getPath('userData')
+      const settingsStore = new SettingsStore(userDataDir)
+      settingsStoreRef = settingsStore
+      const initialSettings = await settingsStore.getSettings()
 
     workspaceServer = new WorkspaceServer()
     workspaceServer.setAppDistDir(path.join(__dirname, '..', 'dist'))
@@ -363,12 +394,21 @@ if (!gotSingleInstanceLock) {
       }
     })
   })
+    .catch((error) => {
+      console.error('[UIFlow] Fatal startup error:', error)
+      app.exit(1)
+    })
 
   app.on('before-quit', () => {
     runtimeHeartbeat?.stopSync()
     void auditService?.stop()
     void watcher?.stop()
     void workspaceServer?.stop()
+    for (const extraWin of BrowserWindow.getAllWindows()) {
+      if (extraWin !== mainWindow && !extraWin.isDestroyed()) {
+        extraWin.destroy()
+      }
+    }
   })
 
   app.on('window-all-closed', () => {
