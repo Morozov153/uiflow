@@ -175,15 +175,40 @@ function AppShell() {
     [],
   )
 
+  const themeSwitchRafRef = useRef<number>(0)
+
   const applyTheme = useCallback((nextTheme: ThemeMode) => {
+    const root = document.documentElement
+    if (themeSwitchRafRef.current) {
+      cancelAnimationFrame(themeSwitchRafRef.current)
+      themeSwitchRafRef.current = 0
+    }
+    root.classList.add('is-theme-switching')
+    root.setAttribute('data-theme', nextTheme)
+    void root.offsetWidth
     setThemeState(nextTheme)
-    document.documentElement.setAttribute('data-theme', nextTheme)
+    themeSwitchRafRef.current = requestAnimationFrame(() => {
+      themeSwitchRafRef.current = requestAnimationFrame(() => {
+        themeSwitchRafRef.current = 0
+        root.classList.remove('is-theme-switching')
+      })
+    })
     try {
       window.localStorage.setItem(STORAGE_THEME_KEY, nextTheme)
     } catch {
       // ignore storage errors
     }
     void window.uiflow?.updateSettings({ theme: nextTheme })
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (themeSwitchRafRef.current) {
+        cancelAnimationFrame(themeSwitchRafRef.current)
+        themeSwitchRafRef.current = 0
+      }
+      document.documentElement.classList.remove('is-theme-switching')
+    }
   }, [])
 
   const applyLocale = useCallback(

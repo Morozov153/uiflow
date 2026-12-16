@@ -50,43 +50,18 @@ svg {
   flex-shrink: 0;
 }
 
-/* Smooth theme switching on shell surfaces (canvas iframes unaffected) */
-.uf-shell,
-.uf-topbar,
-.uf-sidebar,
-.uf-inspector,
-.uf-collapsed-dock,
-.uf-welcome-hero,
-.uf-project-card,
-.uf-project-meta-bottom,
-.uf-modal-card,
-.uf-modal-header,
-.uf-modal-footer,
-.uf-history-card,
-.uf-history-timeline,
-.uf-selection-bar,
-.uf-zoom-pill,
-.uf-setting-row,
-.uf-segmented,
-.uf-seg-btn,
-.uf-sliding-switch,
+/* Fast hover feedback on interactive controls only (shell surfaces switch theme instantaneously) */
 .uf-btn-primary,
 .uf-btn-secondary,
 .uf-btn-topbar-accent,
 .uf-icon-btn,
-.uf-input,
+.uf-seg-btn,
 .uf-choice-card,
-.uf-folder-item,
-.uf-combobox-trigger,
-.uf-combobox-menu,
-.uf-tooltip-box,
-.uf-dot-tooltip,
-.uf-min-step {
+.uf-combobox-trigger {
   transition:
-    background-color 220ms ease,
-    border-color 220ms ease,
-    color 220ms ease,
-    box-shadow 220ms ease;
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
 }
 
 /* ==========================================================================
@@ -109,6 +84,20 @@ html.is-window-resizing *,
 html.is-window-resizing *::before,
 html.is-window-resizing *::after {
   transition: none !important;
+}
+
+/* Snap all theme colors/borders/shadows across canvas and UI in a single frame,
+   while preserving the smooth glide of the segmented switch thumb. */
+html.is-theme-switching *,
+html.is-theme-switching *::before,
+html.is-theme-switching *::after {
+  transition: none !important;
+}
+
+html.is-theme-switching .uf-sliding-thumb.is-animated {
+  transition:
+    transform 380ms cubic-bezier(0.32, 0.72, 0, 1),
+    width 380ms cubic-bezier(0.32, 0.72, 0, 1) !important;
 }
 
 .artboard-root {
@@ -712,10 +701,7 @@ html.is-window-resizing *::after {
 .uf-sliding-thumb.is-animated {
   transition:
     transform 380ms cubic-bezier(0.32, 0.72, 0, 1),
-    width 380ms cubic-bezier(0.32, 0.72, 0, 1),
-    background-color 220ms ease,
-    border-color 220ms ease,
-    box-shadow 220ms ease;
+    width 380ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 .uf-sliding-option-wrap {
@@ -2005,9 +1991,7 @@ html.is-window-resizing *::after {
   transform: translateX(0);
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 220ms ease,
-    border-color 220ms ease;
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uf-panel-slot.is-left.is-collapsed .uf-sidebar {
@@ -2030,9 +2014,7 @@ html.is-window-resizing *::after {
   transform: translateX(0);
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 220ms ease,
-    border-color 220ms ease;
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uf-panel-slot.is-right.is-collapsed .uf-inspector {
@@ -2467,10 +2449,7 @@ html.is-window-resizing *::after {
   z-index: 15;
   white-space: nowrap;
   overflow: visible;
-  transition:
-    top 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 220ms ease,
-    border-color 220ms ease;
+  transition: top 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uf-sel-item-group {
