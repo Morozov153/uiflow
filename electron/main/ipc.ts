@@ -267,13 +267,6 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
     'settings:update',
     async (_event, patch: Partial<AppSettings>): Promise<AppSettings> => {
       const updated = await settingsStore.updateSettings(patch)
-      if (patch.theme) {
-        nativeTheme.themeSource = updated.theme
-        const win = getMainWindow()
-        if (win && !win.isDestroyed()) {
-          win.setBackgroundColor(updated.theme === 'dark' ? DARK_BG : LIGHT_BG)
-        }
-      }
       if (
         typeof patch.enableDesignLinter === 'boolean' ||
         typeof patch.enableAutoPreviews === 'boolean'

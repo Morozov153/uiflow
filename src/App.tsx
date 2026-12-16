@@ -185,7 +185,6 @@ function AppShell() {
     }
     root.classList.add('is-theme-switching')
     root.setAttribute('data-theme', nextTheme)
-    void root.offsetWidth
     setThemeState(nextTheme)
     themeSwitchRafRef.current = requestAnimationFrame(() => {
       themeSwitchRafRef.current = requestAnimationFrame(() => {

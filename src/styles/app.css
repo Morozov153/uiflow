@@ -730,6 +730,7 @@ button {
 .artboard-surface {
   position: relative;
   background: #ffffff;
+  color-scheme: light;
   border-radius: 2px;
   overflow: hidden;
   box-shadow: var(--shadow-md);
@@ -740,6 +741,7 @@ button {
   display: block;
   border: none;
   background: #ffffff;
+  color-scheme: light;
   pointer-events: none;
   opacity: 0;
   transition: opacity 120ms ease;

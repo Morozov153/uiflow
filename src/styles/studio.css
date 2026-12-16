@@ -2381,9 +2381,7 @@ html.is-theme-switching .uf-sliding-thumb.is-animated {
   transform: translateY(0);
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 180ms ease,
-    border-color 180ms ease;
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .uf-collapsed-dock.is-hidden {
