@@ -55,7 +55,7 @@ export function SettingsModal({
         if (event.target === event.currentTarget) onClose()
       }}
     >
-      <div className="uf-modal-card is-allow-overflow">
+      <div className="uf-modal-card">
         <header className="uf-modal-header">
           <div className="uf-modal-title-block">
             <h2 className="uf-modal-title">{t('settings.titleShort')}</h2>
@@ -72,7 +72,12 @@ export function SettingsModal({
           </button>
         </header>
 
-        <div className="uf-modal-body is-allow-overflow">
+        <div
+          className="uf-modal-body"
+          onScroll={() => {
+            if (activeTooltip) setActiveTooltip(null)
+          }}
+        >
           <div className="uf-settings-list">
             <div className="uf-setting-row">
               <div className="uf-setting-copy">
