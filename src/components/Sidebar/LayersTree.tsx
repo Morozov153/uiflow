@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import { useI18n } from '../../i18n'
 import type { LayerNode, ScreenInfo, SelectedLayerRef } from '../../shared/types'
 import {
@@ -81,22 +81,22 @@ interface LayerRowProps {
   depth: number
   forceExpand: boolean
   expandedPaths: Set<string>
-  selectedLayer: SelectedLayerRef | null
-  hoveredLayer: SelectedLayerRef | null
+  selectedPath: string | null
+  hoveredPath: string | null
   onToggleExpand: (key: string) => void
   onSelectLayer: (layer: SelectedLayerRef) => void
   onHoverLayer: (layer: SelectedLayerRef | null) => void
   onToggleLayerVisibility: (screenId: string, layerPath: string, nextVisible: boolean) => void
 }
 
-function LayerRow({
+const LayerRow = memo(function LayerRow({
   screenId,
   node,
   depth,
   forceExpand,
   expandedPaths,
-  selectedLayer,
-  hoveredLayer,
+  selectedPath,
+  hoveredPath,
   onToggleExpand,
   onSelectLayer,
   onHoverLayer,
@@ -106,20 +106,21 @@ function LayerRow({
   const expandKey = `${screenId}::${node.path}`
   const hasChildren = node.children.length > 0
   const isExpanded = forceExpand || expandedPaths.has(expandKey)
-  const isSelected =
-    selectedLayer?.screenId === screenId && selectedLayer.path === node.path
-  const isHovered =
-    hoveredLayer?.screenId === screenId && hoveredLayer.path === node.path
+  const isSelected = selectedPath === node.path
+  const isHovered = hoveredPath === node.path
 
-  const layerRef: SelectedLayerRef = {
-    screenId,
-    path: node.path,
-    label: node.label,
-    tag: node.tag,
-    fromInclude: node.fromInclude,
-    rect: node.rect,
-    visible: node.visible,
-  }
+  const layerRef = useMemo<SelectedLayerRef>(
+    () => ({
+      screenId,
+      path: node.path,
+      label: node.label,
+      tag: node.tag,
+      fromInclude: node.fromInclude,
+      rect: node.rect,
+      visible: node.visible,
+    }),
+    [node.fromInclude, node.label, node.path, node.rect, node.tag, node.visible, screenId],
+  )
 
   const paddingLeft = depth * 16
 
@@ -184,8 +185,8 @@ function LayerRow({
             depth={depth + 1}
             forceExpand={forceExpand}
             expandedPaths={expandedPaths}
-            selectedLayer={selectedLayer}
-            hoveredLayer={hoveredLayer}
+            selectedPath={selectedPath}
+            hoveredPath={hoveredPath}
             onToggleExpand={onToggleExpand}
             onSelectLayer={onSelectLayer}
             onHoverLayer={onHoverLayer}
@@ -194,9 +195,9 @@ function LayerRow({
         ))}
     </>
   )
-}
+})
 
-export function LayersTree({
+export const LayersTree = memo(function LayersTree({
   screens,
   layersByScreen,
   selectedScreenIds,
@@ -246,14 +247,14 @@ export function LayersTree({
     })
   }
 
-  const toggleLayer = (key: string) => {
+  const toggleLayer = useCallback((key: string) => {
     setExpandedLayers((prev) => {
       const next = new Set(prev)
       if (next.has(key)) next.delete(key)
       else next.add(key)
       return next
     })
-  }
+  }, [])
 
   return (
     <section className="uf-sidebar-section is-grow" data-layer="Layers Section">
@@ -359,8 +360,8 @@ export function LayersTree({
                           depth={1}
                           forceExpand={Boolean(normalizedQuery)}
                           expandedPaths={expandedLayers}
-                          selectedLayer={selectedLayer}
-                          hoveredLayer={hoveredLayer}
+                          selectedPath={selectedLayer?.screenId === screen.id ? selectedLayer.path : null}
+                          hoveredPath={hoveredLayer?.screenId === screen.id ? hoveredLayer.path : null}
                           onToggleExpand={toggleLayer}
                           onSelectLayer={onSelectLayer}
                           onHoverLayer={onHoverLayer}
@@ -376,4 +377,4 @@ export function LayersTree({
       )}
     </section>
   )
-}
+})

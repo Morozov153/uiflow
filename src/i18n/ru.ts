@@ -166,6 +166,11 @@ export const ru = {
   'exportZip.optHandoffHint': 'Оглавление экранов, размеры, таблица CSS-токенов и список ресурсов для ИИ-верстальщика',
   'exportZip.submit': 'Собрать и сохранить ZIP',
   'exportZip.exporting': 'Экспорт…',
+  'export.progressRendering': 'Подготовка макетов ({current} из {total})',
+  'export.progressPackaging': 'Упаковка ZIP-архива…',
+  'export.progressSingle': 'Сохранение макета…',
+  'export.progressCopy': 'Копирование PNG…',
+  'export.canceled': 'Экспорт отменён',
 
   'toast.pngCopied': 'Скриншот PNG @{scale}x скопирован в буфер обмена',
   'toast.fileSaved': 'Файл {format} успешно сохранён',

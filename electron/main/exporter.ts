@@ -1,7 +1,9 @@
+import crypto from 'node:crypto'
 import { BrowserWindow, clipboard, nativeImage, session } from 'electron'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type {
+  ExportProgressEvent,
   ExportScale,
   ExportZipOptions,
   LayerRect,
@@ -9,6 +11,7 @@ import type {
   ScreenInfo,
   SingleExportFormat,
 } from '../../src/shared/types'
+import { resolveHtmlIncludes } from './include-resolver'
 import {
   buildHandoffMarkdown,
   buildStandaloneHtml,
@@ -16,6 +19,7 @@ import {
   extractCssTokens,
   makeSafeScreenFileSlug,
   type HandoffScreenSummary,
+  type StandaloneHtmlCache,
   type ZipEntry,
 } from './zip-builder'
 
@@ -364,6 +368,19 @@ function toRawScreenUrl(screenUrl: string): string {
 }
 
 const EXPORT_PARTITION = 'uiflow-export'
+const WARM_WINDOW_IDLE_MS = 30_000
+const MAX_RENDER_CACHE_BYTES = 64 * 1024 * 1024
+
+export class ExportCanceledError extends Error {
+  constructor() {
+    super('Export canceled')
+    this.name = 'ExportCanceledError'
+  }
+}
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
 
 function isLocalExportUrl(rawUrl: string): boolean {
   try {
@@ -382,6 +399,122 @@ function isLocalExportUrl(rawUrl: string): boolean {
 
 export class ScreenExporter {
   private exportFilterInstalled = false
+  private warmWindow: BrowserWindow | null = null
+  private warmNoopPaint = () => {}
+  private warmIdleTimer: ReturnType<typeof setTimeout> | null = null
+  private activeExtraWindows = new Set<BrowserWindow>()
+  private renderCache = new Map<string, Buffer>()
+  private renderCacheBytes = 0
+
+  clearCache(): void {
+    this.renderCache.clear()
+    this.renderCacheBytes = 0
+  }
+
+  dispose(): void {
+    if (this.warmIdleTimer) {
+      clearTimeout(this.warmIdleTimer)
+      this.warmIdleTimer = null
+    }
+    this.destroyWarmWindow()
+    for (const extra of [...this.activeExtraWindows]) {
+      this.activeExtraWindows.delete(extra)
+      if (!extra.isDestroyed()) {
+        extra.destroy()
+      }
+    }
+    this.clearCache()
+  }
+
+  private getCachedBuffer(key: string): Buffer | null {
+    const hit = this.renderCache.get(key)
+    if (!hit) return null
+    // Refresh LRU order
+    this.renderCache.delete(key)
+    this.renderCache.set(key, hit)
+    return hit
+  }
+
+  private putCachedBuffer(key: string, buf: Buffer): void {
+    if (buf.byteLength > MAX_RENDER_CACHE_BYTES / 2) return
+    const prev = this.renderCache.get(key)
+    if (prev) {
+      this.renderCacheBytes -= prev.byteLength
+      this.renderCache.delete(key)
+    }
+    while (this.renderCacheBytes + buf.byteLength > MAX_RENDER_CACHE_BYTES && this.renderCache.size > 0) {
+      const oldestKey = this.renderCache.keys().next().value
+      if (!oldestKey) break
+      const oldest = this.renderCache.get(oldestKey)
+      this.renderCache.delete(oldestKey)
+      if (oldest) this.renderCacheBytes -= oldest.byteLength
+    }
+    this.renderCache.set(key, buf)
+    this.renderCacheBytes += buf.byteLength
+  }
+
+  private async computeAssetsSignature(rootPath: string): Promise<string> {
+    const assetsRoot = path.join(path.resolve(rootPath), 'assets')
+    const hash = crypto.createHash('sha1')
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 3) return
+      let entries
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name))
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        const rel = path.relative(assetsRoot, full).replace(/\\/g, '/')
+        if (entry.isDirectory()) {
+          await walk(full, depth + 1)
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(full)
+            hash.update(`${rel}|${st.size}|${Math.round(st.mtimeMs)}\n`)
+            if (/\.css$/i.test(entry.name) && st.size <= 512 * 1024) {
+              const cssText = await fs.readFile(full, 'utf8')
+              hash.update(cssText)
+            }
+          } catch {
+            // skip disappearing asset
+          }
+        }
+      }
+    }
+    await walk(assetsRoot, 0)
+    return hash.digest('hex').slice(0, 16)
+  }
+
+  private async computeRenderCacheKey(
+    rootPath: string,
+    screen: ScreenInfo,
+    assetsSig: string,
+    params: { format: SingleExportFormat; scale: ExportScale; clip?: LayerRect | null },
+    htmlCache?: StandaloneHtmlCache,
+  ): Promise<string | null> {
+    try {
+      const fullHtmlPath = path.resolve(rootPath, screen.relativePath)
+      const rawHtml = await fs.readFile(fullHtmlPath, 'utf8')
+      const resolved = await resolveHtmlIncludes(rawHtml, fullHtmlPath, rootPath, {
+        markIncludeRoots: false,
+        fileCache: htmlCache?.files,
+        realRootPath: htmlCache?.realRootPath,
+      })
+      const clipSig =
+        params.clip && params.clip.width > 0 && params.clip.height > 0
+          ? `${params.clip.x},${params.clip.y},${params.clip.width},${params.clip.height}`
+          : 'full'
+      const h = crypto.createHash('sha1')
+      h.update(resolved.html)
+      h.update(`|${assetsSig}|${screen.width}x${screen.height}|${params.format}|${params.scale}|${clipSig}`)
+      return h.digest('hex')
+    } catch {
+      return null
+    }
+  }
 
   private ensureExportSessionFilter(): void {
     if (this.exportFilterInstalled) return
@@ -407,11 +540,7 @@ export class ScreenExporter {
     }
   }
 
-  private async withOffscreenWindow<T>(
-    width: number,
-    height: number,
-    fn: (win: BrowserWindow) => Promise<T>,
-  ): Promise<T> {
+  private createOffscreenWindow(width: number, height: number): BrowserWindow {
     this.ensureExportSessionFilter()
     const win = new BrowserWindow({
       width: Math.max(width, 320),
@@ -429,19 +558,158 @@ export class ScreenExporter {
         backgroundThrottling: false,
       },
     })
-
-    const noopPaint = () => {}
-    win.webContents.on('paint', noopPaint)
     win.webContents.setFrameRate(60)
+    return win
+  }
 
+  private acquireWarmWindow(width: number, height: number): BrowserWindow {
+    if (this.warmIdleTimer) {
+      clearTimeout(this.warmIdleTimer)
+      this.warmIdleTimer = null
+    }
+    if (this.warmWindow && !this.warmWindow.isDestroyed()) {
+      return this.warmWindow
+    }
+    const win = this.createOffscreenWindow(width, height)
+    win.webContents.on('paint', this.warmNoopPaint)
+    this.warmWindow = win
+    return win
+  }
+
+  private scheduleWarmWindowIdle(): void {
+    if (this.warmIdleTimer) clearTimeout(this.warmIdleTimer)
+    this.warmIdleTimer = setTimeout(() => {
+      this.warmIdleTimer = null
+      this.destroyWarmWindow()
+    }, WARM_WINDOW_IDLE_MS)
+    this.warmIdleTimer.unref?.()
+  }
+
+  private destroyWarmWindow(): void {
+    if (!this.warmWindow) return
+    const current = this.warmWindow
+    this.warmWindow = null
+    try {
+      current.webContents.removeListener('paint', this.warmNoopPaint)
+    } catch {
+      // ignore
+    }
+    if (!current.isDestroyed()) {
+      current.destroy()
+    }
+  }
+
+  private async withWarmOffscreenWindow<T>(
+    width: number,
+    height: number,
+    fn: (win: BrowserWindow) => Promise<T>,
+  ): Promise<T> {
+    const win = this.acquireWarmWindow(width, height)
     try {
       return await fn(win)
     } finally {
-      win.webContents.removeListener('paint', noopPaint)
+      this.scheduleWarmWindowIdle()
+    }
+  }
+
+  private async withTemporaryOffscreenWindow<T>(
+    width: number,
+    height: number,
+    fn: (win: BrowserWindow) => Promise<T>,
+  ): Promise<T> {
+    const win = this.createOffscreenWindow(width, height)
+    const noopPaint = () => {}
+    win.webContents.on('paint', noopPaint)
+    this.activeExtraWindows.add(win)
+    try {
+      return await fn(win)
+    } finally {
+      this.activeExtraWindows.delete(win)
+      try {
+        win.webContents.removeListener('paint', noopPaint)
+      } catch {
+        // ignore
+      }
       if (!win.isDestroyed()) {
         win.destroy()
       }
     }
+  }
+
+  private async waitForFrameReady(win: BrowserWindow, settleMs = 20): Promise<void> {
+    await win.webContents.executeJavaScript(
+      `(async () => {
+        if (document.fonts && document.fonts.ready) {
+          await Promise.race([
+            document.fonts.ready.catch(() => {}),
+            new Promise((r) => setTimeout(r, 250)),
+          ]);
+        }
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        await new Promise((r) => setTimeout(r, ${Math.max(0, settleMs)}));
+      })()`,
+    )
+  }
+
+  private async extractSvgFromLoadedWindow(
+    win: BrowserWindow,
+    screen: ScreenInfo,
+    options: { clip?: LayerRect | null; matFontB64?: string },
+  ): Promise<Buffer> {
+    const pfx = `${makeSafeScreenFileSlug(screen).replace(/[^a-zA-Z0-9_-]/g, '')}-`
+    let svgStr = String(
+      await win.webContents.executeJavaScript(
+        `${DOM_TO_SVG_SCRIPT}(${screen.width}, ${screen.height}, ${JSON.stringify(options.matFontB64 ?? '')}, ${JSON.stringify(pfx)})`,
+      ),
+    )
+
+    if (options.clip && options.clip.width > 0 && options.clip.height > 0) {
+      const cx = Number(options.clip.x).toFixed(2)
+      const cy = Number(options.clip.y).toFixed(2)
+      const cw = Number(options.clip.width).toFixed(2)
+      const ch = Number(options.clip.height).toFixed(2)
+      svgStr = svgStr
+        .replace(
+          /width="[^"]+" height="[^"]+" viewBox="[^"]+"/,
+          `width="${cw}" height="${ch}" viewBox="${cx} ${cy} ${cw} ${ch}"`,
+        )
+        .replace(
+          new RegExp(
+            `<clipPath id="${pfx}root-clip"><rect x="0" y="0" width="[^"]+" height="[^"]+"\\/><\\/clipPath>`,
+          ),
+          `<clipPath id="${pfx}root-clip"><rect x="${cx}" y="${cy}" width="${cw}" height="${ch}"/></clipPath>`,
+        )
+    }
+    return Buffer.from(svgStr, 'utf8')
+  }
+
+  private async captureRasterFromLoadedWindow(
+    win: BrowserWindow,
+    screen: ScreenInfo,
+    options: { format: 'png' | 'jpg'; scale: ExportScale; clip?: LayerRect | null },
+  ): Promise<Buffer> {
+    const scale = options.scale
+    const targetW = Math.max(1, Math.round(screen.width * scale))
+    const targetH = Math.max(1, Math.round(screen.height * scale))
+    const captureRect =
+      options.clip && options.clip.width > 0 && options.clip.height > 0
+        ? {
+            x: Math.max(0, Math.round(options.clip.x * scale)),
+            y: Math.max(0, Math.round(options.clip.y * scale)),
+            width: Math.max(1, Math.min(targetW, Math.round(options.clip.width * scale))),
+            height: Math.max(1, Math.min(targetH, Math.round(options.clip.height * scale))),
+          }
+        : {
+            x: 0,
+            y: 0,
+            width: targetW,
+            height: targetH,
+          }
+
+    const image = await win.webContents.capturePage(captureRect)
+    const buf = options.format === 'jpg' ? image.toJPEG(94) : image.toPNG()
+    await yieldEventLoop()
+    return buf
   }
 
   private async captureInWindow(
@@ -462,69 +730,22 @@ export class ScreenExporter {
     win.webContents.setZoomFactor(1)
     await Promise.race([
       win.loadURL(toRawScreenUrl(screen.url)).catch(() => {}),
-      new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
     ])
-    win.webContents.setZoomFactor(scale)
+    if (scale !== 1) {
+      win.webContents.setZoomFactor(scale)
+    }
 
     try {
-      await win.webContents.executeJavaScript(
-        `(async () => {
-        if (document.fonts && document.fonts.ready) {
-          await Promise.race([
-            document.fonts.ready.catch(() => {}),
-            new Promise((r) => setTimeout(r, 300)),
-          ]);
-        }
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        await new Promise((r) => setTimeout(r, 60));
-      })()`,
-      )
-
+      await this.waitForFrameReady(win, 20)
       if (options.format === 'svg') {
-        const pfx = `${makeSafeScreenFileSlug(screen).replace(/[^a-zA-Z0-9_-]/g, '')}-`
-        let svgStr = String(
-          await win.webContents.executeJavaScript(
-            `${DOM_TO_SVG_SCRIPT}(${screen.width}, ${screen.height}, ${JSON.stringify(options.matFontB64 ?? '')}, ${JSON.stringify(pfx)})`,
-          ),
-        )
-
-        if (options.clip && options.clip.width > 0 && options.clip.height > 0) {
-          const cx = Number(options.clip.x).toFixed(2)
-          const cy = Number(options.clip.y).toFixed(2)
-          const cw = Number(options.clip.width).toFixed(2)
-          const ch = Number(options.clip.height).toFixed(2)
-          svgStr = svgStr
-            .replace(
-              /width="[^"]+" height="[^"]+" viewBox="[^"]+"/,
-              `width="${cw}" height="${ch}" viewBox="${cx} ${cy} ${cw} ${ch}"`,
-            )
-            .replace(
-              new RegExp(
-                `<clipPath id="${pfx}root-clip"><rect x="0" y="0" width="[^"]+" height="[^"]+"\\/><\\/clipPath>`,
-              ),
-              `<clipPath id="${pfx}root-clip"><rect x="${cx}" y="${cy}" width="${cw}" height="${ch}"/></clipPath>`,
-            )
-        }
-        return Buffer.from(svgStr, 'utf8')
+        return await this.extractSvgFromLoadedWindow(win, screen, options)
       }
-
-      const captureRect =
-        options.clip && options.clip.width > 0 && options.clip.height > 0
-          ? {
-              x: Math.max(0, Math.round(options.clip.x * scale)),
-              y: Math.max(0, Math.round(options.clip.y * scale)),
-              width: Math.max(1, Math.min(targetW, Math.round(options.clip.width * scale))),
-              height: Math.max(1, Math.min(targetH, Math.round(options.clip.height * scale))),
-            }
-          : {
-              x: 0,
-              y: 0,
-              width: targetW,
-              height: targetH,
-            }
-
-      const image = await win.webContents.capturePage(captureRect)
-      return options.format === 'jpg' ? image.toJPEG(94) : image.toPNG()
+      return await this.captureRasterFromLoadedWindow(win, screen, {
+        format: options.format,
+        scale,
+        clip: options.clip,
+      })
     } finally {
       if (!win.isDestroyed()) {
         win.webContents.setZoomFactor(1)
@@ -532,19 +753,129 @@ export class ScreenExporter {
     }
   }
 
+  private async captureCombinedSvgAndPng(
+    win: BrowserWindow,
+    screen: ScreenInfo,
+    options: {
+      needSvg: boolean
+      needPng: boolean
+      pngScale: ExportScale
+      matFontB64: string
+    },
+  ): Promise<{ svg?: Buffer; png?: Buffer }> {
+    const out: { svg?: Buffer; png?: Buffer } = {}
+    if (options.needSvg && options.needPng) {
+      // Load URL once: extract vector SVG at 1x, then resize + zoom and capture PNG without reloading
+      win.setContentSize(Math.max(1, screen.width), Math.max(1, screen.height))
+      win.webContents.setZoomFactor(1)
+      await Promise.race([
+        win.loadURL(toRawScreenUrl(screen.url)).catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ])
+      try {
+        await this.waitForFrameReady(win, 20)
+        out.svg = await this.extractSvgFromLoadedWindow(win, screen, {
+          matFontB64: options.matFontB64,
+        })
+        const targetW = Math.max(1, Math.round(screen.width * options.pngScale))
+        const targetH = Math.max(1, Math.round(screen.height * options.pngScale))
+        if (options.pngScale !== 1) {
+          win.setContentSize(targetW, targetH)
+          win.webContents.setZoomFactor(options.pngScale)
+          await this.waitForFrameReady(win, 24)
+        }
+        out.png = await this.captureRasterFromLoadedWindow(win, screen, {
+          format: 'png',
+          scale: options.pngScale,
+        })
+      } finally {
+        if (!win.isDestroyed()) {
+          win.webContents.setZoomFactor(1)
+        }
+      }
+      return out
+    }
+
+    if (options.needPng) {
+      out.png = await this.captureInWindow(win, screen, {
+        format: 'png',
+        scale: options.pngScale,
+      })
+    } else if (options.needSvg) {
+      out.svg = await this.captureInWindow(win, screen, {
+        format: 'svg',
+        scale: 1,
+        matFontB64: options.matFontB64,
+      })
+    }
+    return out
+  }
+
   async renderSingle(
     rootPath: string,
     screen: ScreenInfo,
-    options: { format: SingleExportFormat; scale: ExportScale; clip?: LayerRect | null },
+    options: {
+      format: SingleExportFormat
+      scale: ExportScale
+      clip?: LayerRect | null
+      signal?: AbortSignal
+      onProgress?: (progress: ExportProgressEvent) => void
+      progressKind?: 'single' | 'copy'
+    },
   ): Promise<Buffer> {
+    if (options.signal?.aborted) throw new ExportCanceledError()
+    const scale = options.format === 'svg' ? 1 : options.scale
+    const assetsSig = await this.computeAssetsSignature(rootPath)
+    const cacheKey = await this.computeRenderCacheKey(rootPath, screen, assetsSig, {
+      format: options.format,
+      scale,
+      clip: options.clip,
+    })
+
+    if (cacheKey) {
+      const cached = this.getCachedBuffer(cacheKey)
+      if (cached) {
+        options.onProgress?.({
+          kind: options.progressKind ?? 'single',
+          phase: 'rendering',
+          current: 1,
+          total: 1,
+          screenTitle: screen.title,
+          cached: true,
+        })
+        return cached
+      }
+    }
+
+    options.onProgress?.({
+      kind: options.progressKind ?? 'single',
+      phase: 'rendering',
+      current: 0,
+      total: 1,
+      screenTitle: screen.title,
+      cached: false,
+    })
+
     const matFontB64 =
       options.format === 'svg' ? await this.readOptionalMaterialFontBase64(rootPath) : ''
-    const scale = options.format === 'svg' ? 1 : options.scale
-    return this.withOffscreenWindow(
+    const buf = await this.withWarmOffscreenWindow(
       Math.round(screen.width * scale),
       Math.round(screen.height * scale),
       (win) => this.captureInWindow(win, screen, { ...options, matFontB64 }),
     )
+    if (options.signal?.aborted) throw new ExportCanceledError()
+    if (cacheKey) {
+      this.putCachedBuffer(cacheKey, buf)
+    }
+    options.onProgress?.({
+      kind: options.progressKind ?? 'single',
+      phase: 'rendering',
+      current: 1,
+      total: 1,
+      screenTitle: screen.title,
+      cached: false,
+    })
+    return buf
   }
 
   async copyPngToClipboard(
@@ -552,11 +883,16 @@ export class ScreenExporter {
     screen: ScreenInfo,
     scale: ExportScale = 2,
     clip?: LayerRect | null,
+    onProgress?: (progress: ExportProgressEvent) => void,
+    signal?: AbortSignal,
   ): Promise<number> {
     const buffer = await this.renderSingle(rootPath, screen, {
       format: 'png',
       scale,
       clip,
+      onProgress,
+      signal,
+      progressKind: 'copy',
     })
     const img = nativeImage.createFromBuffer(buffer)
     clipboard.writeImage(img)
@@ -569,8 +905,11 @@ export class ScreenExporter {
     locale: Locale
     screens: ScreenInfo[]
     options: ExportZipOptions
+    signal?: AbortSignal
+    onProgress?: (progress: ExportProgressEvent) => void
   }): Promise<Buffer> {
-    const { rootPath, projectName, locale, screens, options } = params
+    const { rootPath, projectName, locale, screens, options, signal, onProgress } = params
+    const total = screens.length
     const entries: ZipEntry[] = []
     const collectedAssets = new Set<string>()
     const summaries: HandoffScreenSummary[] = []
@@ -589,35 +928,166 @@ export class ScreenExporter {
     }
 
     const needBrowser = options.includePng || options.includeSvg
-    const matFontB64 = options.includeSvg
-      ? await this.readOptionalMaterialFontBase64(rootPath)
-      : ''
+    const resolvedRoot = path.resolve(rootPath)
+    const realRootPath = await fs.realpath(resolvedRoot).catch(() => resolvedRoot)
+    const htmlCache: StandaloneHtmlCache = { files: new Map(), realRootPath }
 
     const renderMap = new Map<string, { png?: Buffer; svg?: Buffer }>()
+    let completedCount = 0
 
     if (needBrowser && screens.length > 0) {
-      await this.withOffscreenWindow(screens[0].width, screens[0].height, async (win) => {
-        for (const screen of screens) {
-          const rendered: { png?: Buffer; svg?: Buffer } = {}
-          if (options.includePng) {
-            rendered.png = await this.captureInWindow(win, screen, {
-              format: 'png',
-              scale: options.pngScale,
-            })
+      const [matFontB64, assetsSig] = await Promise.all([
+        options.includeSvg ? this.readOptionalMaterialFontBase64(rootPath) : Promise.resolve(''),
+        this.computeAssetsSignature(rootPath),
+      ])
+
+      interface RenderTask {
+        screen: ScreenInfo
+        needPng: boolean
+        needSvg: boolean
+        pngKey: string | null
+        svgKey: string | null
+      }
+
+      const pendingTasks: RenderTask[] = []
+
+      for (const screen of screens) {
+        if (signal?.aborted) throw new ExportCanceledError()
+        const rendered: { png?: Buffer; svg?: Buffer } = {}
+        let needPng = options.includePng
+        let needSvg = options.includeSvg
+        let pngKey: string | null = null
+        let svgKey: string | null = null
+
+        if (needPng) {
+          pngKey = await this.computeRenderCacheKey(
+            rootPath,
+            screen,
+            assetsSig,
+            { format: 'png', scale: options.pngScale },
+            htmlCache,
+          )
+          const hit = pngKey ? this.getCachedBuffer(pngKey) : null
+          if (hit) {
+            rendered.png = hit
+            needPng = false
           }
-          if (options.includeSvg) {
-            rendered.svg = await this.captureInWindow(win, screen, {
-              format: 'svg',
-              scale: 1,
+        }
+        if (needSvg) {
+          svgKey = await this.computeRenderCacheKey(
+            rootPath,
+            screen,
+            assetsSig,
+            { format: 'svg', scale: 1 },
+            htmlCache,
+          )
+          const hit = svgKey ? this.getCachedBuffer(svgKey) : null
+          if (hit) {
+            rendered.svg = hit
+            needSvg = false
+          }
+        }
+
+        renderMap.set(screen.id, rendered)
+        if (needPng || needSvg) {
+          pendingTasks.push({ screen, needPng, needSvg, pngKey, svgKey })
+        } else {
+          completedCount += 1
+          onProgress?.({
+            kind: 'zip',
+            phase: 'rendering',
+            current: completedCount,
+            total,
+            screenTitle: screen.title,
+            cached: true,
+          })
+        }
+      }
+
+      if (pendingTasks.length > 0) {
+        let nextIndex = 0
+        const runWorker = async (win: BrowserWindow): Promise<void> => {
+          while (nextIndex < pendingTasks.length) {
+            if (signal?.aborted) throw new ExportCanceledError()
+            const task = pendingTasks[nextIndex]
+            nextIndex += 1
+            onProgress?.({
+              kind: 'zip',
+              phase: 'rendering',
+              current: completedCount,
+              total,
+              screenTitle: task.screen.title,
+              cached: false,
+            })
+            const captured = await this.captureCombinedSvgAndPng(win, task.screen, {
+              needPng: task.needPng,
+              needSvg: task.needSvg,
+              pngScale: options.pngScale,
               matFontB64,
             })
+            if (signal?.aborted) throw new ExportCanceledError()
+            const existing = renderMap.get(task.screen.id) ?? {}
+            if (captured.png) {
+              existing.png = captured.png
+              if (task.pngKey) this.putCachedBuffer(task.pngKey, captured.png)
+            }
+            if (captured.svg) {
+              existing.svg = captured.svg
+              if (task.svgKey) this.putCachedBuffer(task.svgKey, captured.svg)
+            }
+            renderMap.set(task.screen.id, existing)
+            completedCount += 1
+            onProgress?.({
+              kind: 'zip',
+              phase: 'rendering',
+              current: completedCount,
+              total,
+              screenTitle: task.screen.title,
+              cached: false,
+            })
           }
-          renderMap.set(screen.id, rendered)
         }
-      })
+
+        const useTwoWorkers =
+          pendingTasks.length >= 3 && !(options.includePng && options.pngScale >= 3)
+        const firstScreen = pendingTasks[0].screen
+        if (useTwoWorkers) {
+          const secondScreen = pendingTasks[1].screen
+          await this.withWarmOffscreenWindow(firstScreen.width, firstScreen.height, async (win1) => {
+            await this.withTemporaryOffscreenWindow(
+              secondScreen.width,
+              secondScreen.height,
+              async (win2) => {
+                await Promise.all([runWorker(win1), runWorker(win2)])
+              },
+            )
+          })
+        } else {
+          await this.withWarmOffscreenWindow(firstScreen.width, firstScreen.height, (win) =>
+            runWorker(win),
+          )
+        }
+      }
     }
 
-    for (const screen of screens) {
+    if (signal?.aborted) throw new ExportCanceledError()
+    onProgress?.({
+      kind: 'zip',
+      phase: 'packaging',
+      current: total,
+      total,
+    })
+
+    const standaloneHtmlResults = options.includeHtml
+      ? await Promise.all(
+          screens.map((screen) => buildStandaloneHtml(rootPath, screen.relativePath, htmlCache)),
+        )
+      : []
+
+    if (signal?.aborted) throw new ExportCanceledError()
+
+    for (let idx = 0; idx < screens.length; idx += 1) {
+      const screen = screens[idx]
       const slug = getUniqueSlug(screen)
       const files: string[] = []
       const rendered = renderMap.get(screen.id)
@@ -629,11 +1099,13 @@ export class ScreenExporter {
       }
 
       if (options.includeHtml) {
-        const { html, assetFiles } = await buildStandaloneHtml(rootPath, screen.relativePath)
-        for (const asset of assetFiles) collectedAssets.add(asset)
-        const htmlName = `${slug}.html`
-        entries.push({ name: htmlName, data: html })
-        files.push(htmlName)
+        const standalone = standaloneHtmlResults[idx]
+        if (standalone) {
+          for (const asset of standalone.assetFiles) collectedAssets.add(asset)
+          const htmlName = `${slug}.html`
+          entries.push({ name: htmlName, data: standalone.html })
+          files.push(htmlName)
+        }
       }
 
       if (options.includeSvg && rendered?.svg) {
@@ -646,17 +1118,23 @@ export class ScreenExporter {
     }
 
     const sortedAssets = [...collectedAssets].sort()
-    for (const assetRel of sortedAssets) {
-      const fullAssetPath = path.resolve(rootPath, 'assets', assetRel)
-      try {
-        const stat = await fs.stat(fullAssetPath)
-        if (stat.isFile()) {
-          const data = await fs.readFile(fullAssetPath)
-          entries.push({ name: `assets/${assetRel}`, data })
+    const assetDataList = await Promise.all(
+      sortedAssets.map(async (assetRel) => {
+        const fullAssetPath = path.resolve(rootPath, 'assets', assetRel)
+        try {
+          const stat = await fs.stat(fullAssetPath)
+          if (stat.isFile()) {
+            const data = await fs.readFile(fullAssetPath)
+            return { name: `assets/${assetRel}`, data }
+          }
+        } catch {
+          // skip missing asset
         }
-      } catch {
-        // skip missing asset
-      }
+        return null
+      }),
+    )
+    for (const item of assetDataList) {
+      if (item) entries.push(item)
     }
 
     if (options.includeHandoffMd) {
@@ -672,6 +1150,8 @@ export class ScreenExporter {
       entries.push({ name: 'HANDOFF.md', data: md })
     }
 
+    await yieldEventLoop()
+    if (signal?.aborted) throw new ExportCanceledError()
     return createZipBuffer(entries)
   }
 }

@@ -4,6 +4,10 @@ import path from 'node:path'
 export interface IncludeResolveOptions {
   markIncludeRoots?: boolean
   maxDepth?: number
+  /** Optional request-scoped cache for component reads during batch exports. */
+  fileCache?: Map<string, string | null>
+  /** Optional pre-resolved fs.realpath(rootPath) for batch operations. */
+  realRootPath?: string
 }
 
 export interface IncludeResolveResult {
@@ -20,13 +24,15 @@ function isInsideRoot(rootPath: string, candidatePath: string): boolean {
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
-async function isRealPathInsideRoot(rootPath: string, candidatePath: string): Promise<boolean> {
+async function isRealPathInsideRoot(
+  rootPath: string,
+  candidatePath: string,
+  preResolvedRoot?: string,
+): Promise<boolean> {
   if (!isInsideRoot(rootPath, candidatePath)) return false
   try {
-    const [realRoot, realCandidate] = await Promise.all([
-      fs.realpath(rootPath),
-      fs.realpath(candidatePath),
-    ])
+    const realRoot = preResolvedRoot ?? (await fs.realpath(rootPath))
+    const realCandidate = await fs.realpath(candidatePath)
     return isInsideRoot(realRoot, realCandidate)
   } catch {
     return false
@@ -219,6 +225,9 @@ export async function resolveHtmlIncludes(
   const resolvedRoot = path.resolve(rootPath)
   const maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH
   const markIncludeRoots = Boolean(options.markIncludeRoots)
+  const fileCache = options.fileCache
+  const realRootPath =
+    options.realRootPath ?? (await fs.realpath(resolvedRoot).catch(() => resolvedRoot))
   const includedFiles = new Set<string>()
   const errors: string[] = []
 
@@ -275,16 +284,26 @@ export async function resolveHtmlIncludes(
 
       let componentContent: string
       try {
-        if (!(await isRealPathInsideRoot(resolvedRoot, candidatePath))) {
-          const err = `Blocked @include symlink outside project root: "${rawTarget}"`
-          errors.push(err)
-          result += markIncludeRoots
-            ? `<div data-uiflow-include-error="1" style="display:none"></div>`
-            : `<!-- @include error: ${err} -->`
-          continue
+        if (fileCache && fileCache.has(normalizedKey)) {
+          const cached = fileCache.get(normalizedKey)
+          if (cached === null || cached === undefined) {
+            throw new Error('Cached missing include')
+          }
+          componentContent = cached
+        } else {
+          if (!(await isRealPathInsideRoot(resolvedRoot, candidatePath, realRootPath))) {
+            const err = `Blocked @include symlink outside project root: "${rawTarget}"`
+            errors.push(err)
+            result += markIncludeRoots
+              ? `<div data-uiflow-include-error="1" style="display:none"></div>`
+              : `<!-- @include error: ${err} -->`
+            continue
+          }
+          componentContent = await fs.readFile(candidatePath, 'utf8')
+          fileCache?.set(normalizedKey, componentContent)
         }
-        componentContent = await fs.readFile(candidatePath, 'utf8')
       } catch {
+        fileCache?.set(normalizedKey, null)
         const err = `Missing @include file: "${rawTarget}"`
         errors.push(err)
         result += markIncludeRoots

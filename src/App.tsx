@@ -37,6 +37,7 @@ import type {
   EditorHistoryStatus,
   ElementComputedStyles,
   ElementPatchPayload,
+  ExportProgressEvent,
   ExportScale,
   ExportZipOptions,
   HistoryLimit,
@@ -124,6 +125,7 @@ function AppShell() {
   const [editingCardMeta, setEditingCardMeta] = useState<ProjectCardMeta | null>(null)
   const [agentGuideTab, setAgentGuideTab] = useState<AgentGuideTab | null>(null)
   const [isExporting, setIsExporting] = useState(false)
+  const [exportProgress, setExportProgress] = useState<ExportProgressEvent | null>(null)
   const [toast, setToast] = useState<{ message: string; kind: 'info' | 'error' } | null>(null)
   const [dismissedInitBanner, setDismissedInitBanner] = useState(false)
   const [isOpening, setIsOpening] = useState(false)
@@ -464,6 +466,21 @@ function AppShell() {
       unsubscribe()
     }
   }, [setLocale])
+
+  useEffect(() => {
+    const api = window.uiflow
+    if (!api) return
+    return api.onExportProgress((progress) => {
+      if (progress.phase === 'done' || progress.phase === 'canceled') {
+        setExportProgress(null)
+        if (progress.phase === 'canceled') {
+          showToast(t('export.canceled'))
+        }
+      } else {
+        setExportProgress(progress)
+      }
+    })
+  }, [showToast, t])
 
   const openFolderByPath = useCallback(
     async (folderPath: string) => {
@@ -913,12 +930,14 @@ function AppShell() {
 
       setIsExporting(true)
       try {
-        await api.copyScreenPng({
+        const res = await api.copyScreenPng({
           screenId: targetScreenId,
           scale: defaultExportScale,
           clip: !explicitScreenId && selectedLayer ? selectedLayer.rect : null,
         })
-        showToast(t('toast.pngCopied', { scale: defaultExportScale }))
+        if (res.bytes > 0) {
+          showToast(t('toast.pngCopied', { scale: defaultExportScale }))
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
         showToast(t('toast.exportError', { message }), 'error')
@@ -1038,6 +1057,52 @@ function AppShell() {
     const report = await window.uiflow?.runScreenAudit(screenId)
     if (report) setLintReport(report)
   }, [])
+
+  const handleClearLayerSelection = useCallback(() => {
+    setSelectedLayer(null)
+    setSelectedLayerStyles(null)
+    setInlineEditingScreenId(null)
+  }, [])
+
+  const handleDeleteSelectedLayer = useCallback(() => {
+    if (selectedLayer && !selectedLayer.fromInclude) {
+      void handleCommitPatch({ deleted: true })
+    }
+  }, [handleCommitPatch, selectedLayer])
+
+  const handleCollapseSidebar = useCallback(() => setSidebarOpen(false), [])
+  const handleCollapseInspector = useCallback(() => setInspectorOpen(false), [])
+  const handleOpenZipModal = useCallback(() => setShowExportZipModal(true), [])
+  const handleOpenPreview = useCallback((screenId: string) => setPreviewScreenId(screenId), [])
+  const handleOpenHistory = useCallback((screenId: string) => setHistoryScreenId(screenId), [])
+  const handleOpenKickoffPrompt = useCallback(() => setAgentGuideTab('kickoff'), [])
+  const handleCopyPngDefault = useCallback(() => {
+    void handleCopyPng()
+  }, [handleCopyPng])
+  const handleExportSingleFormat = useCallback(
+    (format: SingleExportFormat) => {
+      void handleExportSingle(format)
+    },
+    [handleExportSingle],
+  )
+  const handleCopyTextVoid = useCallback(
+    (text: string) => {
+      void handleCopyText(text)
+    },
+    [handleCopyText],
+  )
+  const handleRerunScreenAuditVoid = useCallback(
+    (screenId: string) => {
+      void handleRerunScreenAudit(screenId)
+    },
+    [handleRerunScreenAudit],
+  )
+  const handleCommitPatchVoid = useCallback(
+    (patch: ElementPatchPayload) => {
+      void handleCommitPatch(patch)
+    },
+    [handleCommitPatch],
+  )
 
   const handleCreateOrUpdateProject = useCallback(
     async (options: CreateProjectOptions) => {
@@ -1378,7 +1443,7 @@ function AppShell() {
               selectedLayer={selectedLayer}
               hoveredLayer={hoveredLayer}
               isMutating={isMutating}
-              onCollapse={() => setSidebarOpen(false)}
+              onCollapse={handleCollapseSidebar}
               onSelectPage={handleSelectPage}
               onCreatePage={handleCreatePage}
               onRenamePage={handleRenamePage}
@@ -1463,30 +1528,22 @@ function AppShell() {
               )}
               onRegisterIframe={handleRegisterIframe}
               onSelectedIdsChange={setSelectedIds}
-              onClearLayerSelection={() => {
-                setSelectedLayer(null)
-                setSelectedLayerStyles(null)
-                setInlineEditingScreenId(null)
-              }}
-              onDeleteSelectedLayer={() => {
-                if (selectedLayer && !selectedLayer.fromInclude) {
-                  void handleCommitPatch({ deleted: true })
-                }
-              }}
+              onClearLayerSelection={handleClearLayerSelection}
+              onDeleteSelectedLayer={handleDeleteSelectedLayer}
               onDeepSelectLayer={handleDeepSelectLayer}
               onSelectLintIssue={handleSelectLintIssue}
-              onCopyText={(text) => void handleCopyText(text)}
-              onRerunScreenAudit={(screenId) => void handleRerunScreenAudit(screenId)}
+              onCopyText={handleCopyTextVoid}
+              onRerunScreenAudit={handleRerunScreenAuditVoid}
               onLayoutChange={handleLayoutChange}
               onDuplicateScreen={handleDuplicateScreen}
               onDeleteScreens={handleDeleteScreens}
-              onCopyPng={() => void handleCopyPng()}
+              onCopyPng={handleCopyPngDefault}
               onExportReadyMockup={handleExportReadyMockup}
-              onExportFormat={(format) => void handleExportSingle(format)}
-              onOpenZipModal={() => setShowExportZipModal(true)}
-              onOpenPreview={(screenId) => setPreviewScreenId(screenId)}
-              onOpenHistory={(screenId) => setHistoryScreenId(screenId)}
-              onOpenKickoffPrompt={() => setAgentGuideTab('kickoff')}
+              onExportFormat={handleExportSingleFormat}
+              onOpenZipModal={handleOpenZipModal}
+              onOpenPreview={handleOpenPreview}
+              onOpenHistory={handleOpenHistory}
+              onOpenKickoffPrompt={handleOpenKickoffPrompt}
             />
           </main>
 
@@ -1500,9 +1557,9 @@ function AppShell() {
                   styles={selectedLayerStyles}
                   tokens={projectTokens}
                   onPreviewPatch={handlePreviewPatch}
-                  onCommitPatch={(patch) => void handleCommitPatch(patch)}
+                  onCommitPatch={handleCommitPatchVoid}
                   onStartInlineEdit={handleStartInlineEdit}
-                  onCollapse={() => setInspectorOpen(false)}
+                  onCollapse={handleCollapseInspector}
                 />
               </div>
 
@@ -1577,6 +1634,8 @@ function AppShell() {
           }
           defaultScale={defaultExportScale}
           isExporting={isExporting}
+          exportProgress={exportProgress}
+          onCancelExport={() => void window.uiflow?.cancelExport()}
           onExport={handleExportZip}
           onClose={() => setShowExportZipModal(false)}
         />
@@ -1666,6 +1725,66 @@ function AppShell() {
           onCopyText={handleCopyText}
           onClose={() => setAgentGuideTab(null)}
         />
+      )}
+
+      {exportProgress && !showExportZipModal && (
+        <div className="uf-export-progress-card" role="status" aria-live="polite">
+          <div className="uf-export-progress-head">
+            <span className="uf-export-progress-title">
+              {exportProgress.phase === 'packaging'
+                ? t('export.progressPackaging')
+                : exportProgress.kind === 'copy'
+                  ? t('export.progressCopy')
+                  : exportProgress.kind === 'single'
+                    ? t('export.progressSingle')
+                    : t('export.progressRendering', {
+                        current: Math.min(exportProgress.current, exportProgress.total),
+                        total: exportProgress.total,
+                      })}
+            </span>
+            <div className="uf-export-progress-actions">
+              {exportProgress.kind === 'zip' && exportProgress.total > 0 && (
+                <span className="uf-export-progress-pct">
+                  {exportProgress.phase === 'packaging'
+                    ? '100%'
+                    : `${Math.min(100, Math.round((exportProgress.current / exportProgress.total) * 100))}%`}
+                </span>
+              )}
+              <button
+                type="button"
+                className="uf-export-cancel-btn"
+                onClick={() => void window.uiflow?.cancelExport()}
+              >
+                {t('common.cancel')}
+              </button>
+            </div>
+          </div>
+          {exportProgress.screenTitle && exportProgress.phase === 'rendering' && (
+            <div className="uf-export-progress-sub" title={exportProgress.screenTitle}>
+              {exportProgress.screenTitle}
+            </div>
+          )}
+          <div className="uf-export-progress-bar">
+            <div
+              className="uf-export-progress-fill"
+              style={{
+                width: `${
+                  exportProgress.phase === 'packaging'
+                    ? 100
+                    : exportProgress.total > 0
+                      ? Math.max(
+                          8,
+                          Math.min(
+                            100,
+                            Math.round((exportProgress.current / exportProgress.total) * 100),
+                          ),
+                        )
+                      : 25
+                }%`,
+              }}
+            />
+          </div>
+        </div>
       )}
 
       {toast && (

@@ -8,6 +8,7 @@ import type {
   CssTokenSwatch,
   EditorHistoryStatus,
   ElementPatchPayload,
+  ExportProgressEvent,
   ExportResult,
   ExportScale,
   ExportSingleOptions,
@@ -29,7 +30,7 @@ import type {
 } from '../../src/shared/types'
 import { BackgroundAuditService } from './background-audit'
 import { writeComponentsIndex } from './components-indexer'
-import { ScreenExporter } from './exporter'
+import { ExportCanceledError, ScreenExporter } from './exporter'
 import { HtmlPatchService } from './html-patcher'
 import { readProjectConfig, writeProjectConfig } from './layout-store'
 import {
@@ -68,6 +69,22 @@ function sendProjectEvent(getMainWindow: () => BrowserWindow | null, event: Watc
   }
 }
 
+function sendExportProgress(
+  getMainWindow: () => BrowserWindow | null,
+  progress: ExportProgressEvent,
+): void {
+  const win = getMainWindow()
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('uiflow:exportProgress', progress)
+  }
+}
+
+const previewThumbCache = new Map<
+  string,
+  { mtimeMs: number; size: number; label: string; dataUrl: string }
+>()
+const MAX_PREVIEW_THUMB_CACHE = 80
+
 async function loadProjectPreviewThumbnails(
   projectPath: string,
   maxItems = 2,
@@ -93,16 +110,30 @@ async function loadProjectPreviewThumbnails(
 
     const results: Array<{ label: string; dataUrl: string }> = []
     for (const item of valid) {
+      const cacheKey = process.platform === 'win32' ? item.fullPath.toLowerCase() : item.fullPath
+      const cached = previewThumbCache.get(cacheKey)
+      if (cached && cached.mtimeMs === item.mtimeMs && cached.size === item.size) {
+        results.push({ label: cached.label, dataUrl: cached.dataUrl })
+        continue
+      }
       const buf = await fs.readFile(item.fullPath).catch(() => null)
       if (!buf) continue
       const rawBase = item.name.replace(/\.png$/i, '')
       const parts = rawBase.split('__')
       const lastSeg = parts[parts.length - 1] || rawBase
       const label = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase())
-      results.push({
+      const dataUrl = `data:image/png;base64,${buf.toString('base64')}`
+      if (previewThumbCache.size >= MAX_PREVIEW_THUMB_CACHE) {
+        const firstKey = previewThumbCache.keys().next().value
+        if (firstKey) previewThumbCache.delete(firstKey)
+      }
+      previewThumbCache.set(cacheKey, {
+        mtimeMs: item.mtimeMs,
+        size: item.size,
         label,
-        dataUrl: `data:image/png;base64,${buf.toString('base64')}`,
+        dataUrl,
       })
+      results.push({ label, dataUrl })
     }
     return results
   } catch {
@@ -388,112 +419,49 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
     await watcher.stop()
     await runtimeHeartbeat.stop()
     htmlPatcher.clearAll()
+    exporter.clearCache()
     workspaceServer.setRootPath(folderPath)
 
     let state = await projectManager.openProject(folderPath, settings.locale)
     if (metaPatch) {
       state = await projectManager.updateProjectMeta(metaPatch)
     }
-    await writeComponentsIndex(state.rootPath).catch(() => {})
-    if (process.env.UIFLOW_SMOKE_TEST !== '1' || process.env.UIFLOW_SMOKE_AUDIT === '1') {
-      await versionHistory
-        .ensureInitialVersions(state.rootPath, state.screens, settings.historyLimitPerScreen)
-        .catch(() => {})
-    }
+
+    const openedRoot = state.rootPath
+    const isStillActive = () => projectManager.getActiveRootPath() === openedRoot
+
     runtimeHeartbeat.updateFeatures({
       linter: settings.enableDesignLinter,
       autoPreviews: settings.enableAutoPreviews,
       includes: true,
     })
-    await runtimeHeartbeat.start(state.rootPath).catch(() => {})
     auditService.updateOptions({
       enableDesignLinter: settings.enableDesignLinter,
       enableAutoPreviews: settings.enableAutoPreviews,
     })
-    if (process.env.UIFLOW_SMOKE_TEST !== '1' || process.env.UIFLOW_SMOKE_AUDIT === '1') {
-      await auditService.setProject(state, state.pages[0]?.slug)
-    }
 
-    await settingsStore.recordRecentProject({
-      path: state.rootPath,
-      name: state.name,
-      pageCount: state.pages.length,
-      screenCount: state.screens.length,
-    })
+    // Keep fast, UI-critical steps before returning state; run heavy indexing, history snapshots,
+    // heartbeat, and background audit asynchronously so the canvas mounts immediately.
+    await Promise.all([
+      settingsStore.recordRecentProject({
+        path: state.rootPath,
+        name: state.name,
+        pageCount: state.pages.length,
+        screenCount: state.screens.length,
+      }),
+      watcher.watch(state.rootPath, async (changes) => {
+        if (!isStillActive() || changes.length === 0) return
+        const previous = projectManager.getActiveProject()
+        const structureChange = changes.find((c) => c.kind === 'structure-changed')
 
-    await watcher.watch(state.rootPath, async (changes) => {
-      const previous = projectManager.getActiveProject()
-      for (const change of changes) {
-        if (change.kind === 'screen-modified') {
-          const refreshed = await projectManager.refreshActiveProject()
-          if (!refreshed) return
-          const prevScreen = previous?.screens.find(
-            (s) => s.relativePath.toLowerCase() === change.relativePath.toLowerCase(),
-          )
-          const nextScreen = refreshed.screens.find(
-            (s) => s.relativePath.toLowerCase() === change.relativePath.toLowerCase(),
-          )
-          const metaUnchanged =
-            prevScreen &&
-            nextScreen &&
-            prevScreen.title === nextScreen.title &&
-            prevScreen.width === nextScreen.width &&
-            prevScreen.height === nextScreen.height &&
-            prevScreen.device === nextScreen.device
-
-          if (nextScreen) {
-            htmlPatcher.clearScreen(nextScreen.id)
-            const latestSettings = await settingsStore.getSettings()
-            const htmlContent = await fs
-              .readFile(path.resolve(state.rootPath, nextScreen.relativePath), 'utf8')
-              .catch(() => null)
-            if (htmlContent !== null) {
-              await versionHistory
-                .recordVersion(state.rootPath, nextScreen.id, htmlContent, 'ai', {
-                  limit: latestSettings.historyLimitPerScreen,
-                })
-                .catch(() => {})
-            }
-          }
-
-          if (metaUnchanged && nextScreen) {
-            const stamp = nextReloadStamp(nextScreen.updatedAt)
-            projectManager.bumpScreenVersions([nextScreen.id], stamp)
-            sendProjectEvent(getMainWindow, {
-              type: 'screen-changed',
-              relativePath: nextScreen.relativePath,
-              screenId: nextScreen.id,
-              updatedAt: stamp,
-            })
-            auditService.enqueueScreen(nextScreen.id, true)
-          } else {
-            const stamp = nextReloadStamp(nextScreen?.updatedAt)
-            if (nextScreen) {
-              projectManager.bumpScreenVersions([nextScreen.id], stamp)
-            }
-            const payloadProject = {
-              ...refreshed,
-              screens: refreshed.screens.map((s) =>
-                s.relativePath.toLowerCase() === change.relativePath.toLowerCase()
-                  ? { ...s, updatedAt: stamp }
-                  : s,
-              ),
-            }
-            sendProjectEvent(getMainWindow, {
-              type: 'project-changed',
-              reason: 'screens',
-              project: payloadProject,
-            })
-            await auditService.setProject(payloadProject)
-          }
-        } else {
-          if (change.reason === 'components' || change.reason === 'assets') {
+        if (structureChange && structureChange.kind === 'structure-changed') {
+          if (structureChange.reason === 'components' || structureChange.reason === 'assets') {
             await writeComponentsIndex(state.rootPath).catch(() => {})
           }
           const refreshed = await projectManager.refreshActiveProject()
-          if (!refreshed) return
+          if (!refreshed || !isStillActive()) return
           const shouldBumpAll =
-            change.reason === 'components' || change.reason === 'assets'
+            structureChange.reason === 'components' || structureChange.reason === 'assets'
           const stamp = shouldBumpAll ? nextReloadStamp() : 0
           if (shouldBumpAll) {
             projectManager.bumpScreenVersions(null, stamp)
@@ -509,13 +477,129 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
             : refreshed
           sendProjectEvent(getMainWindow, {
             type: 'project-changed',
-            reason: change.reason,
+            reason: structureChange.reason,
+            project: payloadProject,
+          })
+          await auditService.setProject(payloadProject)
+          return
+        }
+
+        // Batch screen-modified events: refresh project and read settings ONCE for the entire batch
+        const [refreshed, latestSettings] = await Promise.all([
+          projectManager.refreshActiveProject(),
+          settingsStore.getSettings(),
+        ])
+        if (!refreshed || !isStillActive()) return
+
+        const uniqueRelPaths = Array.from(
+          new Set(
+            changes
+              .filter((c): c is Extract<typeof c, { kind: 'screen-modified' }> => c.kind === 'screen-modified')
+              .map((c) => c.relativePath),
+          ),
+        )
+        if (uniqueRelPaths.length === 0) return
+
+        const matchedNextScreens: Array<{
+          relPath: string
+          nextScreen: ProjectState['screens'][number]
+          metaUnchanged: boolean
+        }> = []
+
+        for (const relPath of uniqueRelPaths) {
+          const lower = relPath.toLowerCase()
+          const prevScreen = previous?.screens.find((s) => s.relativePath.toLowerCase() === lower)
+          const nextScreen = refreshed.screens.find((s) => s.relativePath.toLowerCase() === lower)
+          if (!nextScreen) continue
+          const metaUnchanged = Boolean(
+            prevScreen &&
+              prevScreen.title === nextScreen.title &&
+              prevScreen.width === nextScreen.width &&
+              prevScreen.height === nextScreen.height &&
+              prevScreen.device === nextScreen.device,
+          )
+          matchedNextScreens.push({ relPath, nextScreen, metaUnchanged })
+        }
+
+        if (matchedNextScreens.length === 0) return
+
+        await Promise.all(
+          matchedNextScreens.map(async ({ nextScreen }) => {
+            htmlPatcher.clearScreen(nextScreen.id)
+            const htmlContent = await fs
+              .readFile(path.resolve(state.rootPath, nextScreen.relativePath), 'utf8')
+              .catch(() => null)
+            if (htmlContent !== null && isStillActive()) {
+              await versionHistory
+                .recordVersion(state.rootPath, nextScreen.id, htmlContent, 'ai', {
+                  limit: latestSettings.historyLimitPerScreen,
+                })
+                .catch(() => {})
+            }
+          }),
+        )
+
+        if (!isStillActive()) return
+        const allMetaUnchanged = matchedNextScreens.every((item) => item.metaUnchanged)
+
+        if (allMetaUnchanged) {
+          for (const { nextScreen } of matchedNextScreens) {
+            const stamp = nextReloadStamp(nextScreen.updatedAt)
+            projectManager.bumpScreenVersions([nextScreen.id], stamp)
+            sendProjectEvent(getMainWindow, {
+              type: 'screen-changed',
+              relativePath: nextScreen.relativePath,
+              screenId: nextScreen.id,
+              updatedAt: stamp,
+            })
+            auditService.enqueueScreen(nextScreen.id, true)
+          }
+        } else {
+          const stampById = new Map<string, number>()
+          for (const { nextScreen } of matchedNextScreens) {
+            const stamp = nextReloadStamp(nextScreen.updatedAt)
+            stampById.set(nextScreen.id, stamp)
+            projectManager.bumpScreenVersions([nextScreen.id], stamp)
+          }
+          const payloadProject = {
+            ...refreshed,
+            screens: refreshed.screens.map((s) => {
+              const stamp = stampById.get(s.id)
+              return stamp !== undefined ? { ...s, updatedAt: stamp } : s
+            }),
+          }
+          sendProjectEvent(getMainWindow, {
+            type: 'project-changed',
+            reason: 'screens',
             project: payloadProject,
           })
           await auditService.setProject(payloadProject)
         }
+      }),
+    ])
+
+    const runBackgroundSetup = async () => {
+      if (!isStillActive()) return
+      if (!state.wasInitialized) {
+        await writeComponentsIndex(state.rootPath).catch(() => {})
       }
-    })
+      if (!isStillActive()) return
+      await runtimeHeartbeat.start(state.rootPath).catch(() => {})
+      if (process.env.UIFLOW_SMOKE_TEST !== '1' || process.env.UIFLOW_SMOKE_AUDIT === '1') {
+        if (!isStillActive()) return
+        await versionHistory
+          .ensureInitialVersions(state.rootPath, state.screens, settings.historyLimitPerScreen)
+          .catch(() => {})
+        if (!isStillActive()) return
+        await auditService.setProject(state, state.pages[0]?.slug)
+      }
+    }
+
+    if (process.env.UIFLOW_SMOKE_TEST === '1' && process.env.UIFLOW_SMOKE_AUDIT === '1') {
+      await runBackgroundSetup()
+    } else {
+      void runBackgroundSetup()
+    }
 
     return state
   }
@@ -561,6 +645,7 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
     await runtimeHeartbeat.stop()
     await auditService.stop()
     htmlPatcher.clearAll()
+    exporter.clearCache()
     workspaceServer.setRootPath(null)
     projectManager.closeProject()
   })
@@ -692,6 +777,12 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
     clipboard.writeText(String(text ?? ''))
   })
 
+  let activeExportController: AbortController | null = null
+
+  handle('export:cancel', (): void => {
+    activeExportController?.abort()
+  })
+
   handle(
     'export:copyPng',
     async (
@@ -704,13 +795,47 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
       if (!screen) throw new Error(`Screen not found: ${options.screenId}`)
       const settings = await settingsStore.getSettings()
       const scale = options.scale ?? settings.defaultExportScale
-      const bytes = await exporter.copyPngToClipboard(
-        project.rootPath,
-        screen,
-        scale,
-        options.clip,
-      )
-      return { bytes }
+      const controller = new AbortController()
+      activeExportController = controller
+      try {
+        const bytes = await exporter.copyPngToClipboard(
+          project.rootPath,
+          screen,
+          scale,
+          options.clip,
+          (progress) => sendExportProgress(getMainWindow, progress),
+          controller.signal,
+        )
+        sendExportProgress(getMainWindow, {
+          kind: 'copy',
+          phase: 'done',
+          current: 1,
+          total: 1,
+          screenTitle: screen.title,
+        })
+        return { bytes }
+      } catch (err) {
+        if (err instanceof ExportCanceledError) {
+          sendExportProgress(getMainWindow, {
+            kind: 'copy',
+            phase: 'canceled',
+            current: 0,
+            total: 1,
+          })
+          return { bytes: 0 }
+        }
+        sendExportProgress(getMainWindow, {
+          kind: 'copy',
+          phase: 'done',
+          current: 0,
+          total: 1,
+        })
+        throw err
+      } finally {
+        if (activeExportController === controller) {
+          activeExportController = null
+        }
+      }
     },
   )
 
@@ -751,13 +876,51 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
         return { canceled: true }
       }
 
-      const buffer = await exporter.renderSingle(project.rootPath, screen, {
-        format: options.format,
-        scale,
-        clip: options.clip,
-      })
-      await fs.writeFile(saveResult.filePath, buffer)
-      return { filePath: saveResult.filePath, bytes: buffer.byteLength }
+      const controller = new AbortController()
+      activeExportController = controller
+      try {
+        const buffer = await exporter.renderSingle(project.rootPath, screen, {
+          format: options.format,
+          scale,
+          clip: options.clip,
+          signal: controller.signal,
+          progressKind: 'single',
+          onProgress: (progress) => sendExportProgress(getMainWindow, progress),
+        })
+        if (controller.signal.aborted) {
+          throw new ExportCanceledError()
+        }
+        await fs.writeFile(saveResult.filePath, buffer)
+        sendExportProgress(getMainWindow, {
+          kind: 'single',
+          phase: 'done',
+          current: 1,
+          total: 1,
+          screenTitle: screen.title,
+        })
+        return { filePath: saveResult.filePath, bytes: buffer.byteLength }
+      } catch (err) {
+        if (err instanceof ExportCanceledError) {
+          sendExportProgress(getMainWindow, {
+            kind: 'single',
+            phase: 'canceled',
+            current: 0,
+            total: 1,
+          })
+          return { canceled: true }
+        }
+        sendExportProgress(getMainWindow, {
+          kind: 'single',
+          phase: 'done',
+          current: 0,
+          total: 1,
+        })
+        throw err
+      } finally {
+        if (activeExportController === controller) {
+          activeExportController = null
+        }
+      }
     },
   )
 
@@ -790,15 +953,58 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
       }
 
       const settings = await settingsStore.getSettings()
-      const zipBuffer = await exporter.buildHandoffZip({
-        rootPath: project.rootPath,
-        projectName: project.name,
-        locale: settings.locale,
-        screens: targetScreens,
-        options,
+      const controller = new AbortController()
+      activeExportController = controller
+      sendExportProgress(getMainWindow, {
+        kind: 'zip',
+        phase: 'rendering',
+        current: 0,
+        total: targetScreens.length,
+        screenTitle: targetScreens[0]?.title,
       })
-      await fs.writeFile(saveResult.filePath, zipBuffer)
-      return { filePath: saveResult.filePath, bytes: zipBuffer.byteLength }
+      try {
+        const zipBuffer = await exporter.buildHandoffZip({
+          rootPath: project.rootPath,
+          projectName: project.name,
+          locale: settings.locale,
+          screens: targetScreens,
+          options,
+          signal: controller.signal,
+          onProgress: (progress) => sendExportProgress(getMainWindow, progress),
+        })
+        if (controller.signal.aborted) {
+          throw new ExportCanceledError()
+        }
+        await fs.writeFile(saveResult.filePath, zipBuffer)
+        sendExportProgress(getMainWindow, {
+          kind: 'zip',
+          phase: 'done',
+          current: targetScreens.length,
+          total: targetScreens.length,
+        })
+        return { filePath: saveResult.filePath, bytes: zipBuffer.byteLength }
+      } catch (err) {
+        if (err instanceof ExportCanceledError) {
+          sendExportProgress(getMainWindow, {
+            kind: 'zip',
+            phase: 'canceled',
+            current: 0,
+            total: targetScreens.length,
+          })
+          return { canceled: true }
+        }
+        sendExportProgress(getMainWindow, {
+          kind: 'zip',
+          phase: 'done',
+          current: 0,
+          total: targetScreens.length,
+        })
+        throw err
+      } finally {
+        if (activeExportController === controller) {
+          activeExportController = null
+        }
+      }
     },
   )
 

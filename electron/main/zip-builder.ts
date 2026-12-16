@@ -32,7 +32,16 @@ const CRC32_TABLE = (() => {
   return table
 })()
 
+export interface StandaloneHtmlCache {
+  files: Map<string, string | null>
+  realRootPath?: string
+}
+
 export function crc32(buf: Buffer): number {
+  const nativeCrc32 = (zlib as unknown as { crc32?: (data: Uint8Array) => number }).crc32
+  if (typeof nativeCrc32 === 'function') {
+    return nativeCrc32(buf) >>> 0
+  }
   let c = 0xffffffff
   for (let i = 0; i < buf.length; i += 1) {
     c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
@@ -124,15 +133,37 @@ function isInsideDir(baseDir: string, candidate: string): boolean {
 export async function buildStandaloneHtml(
   rootPath: string,
   screenRelativePath: string,
+  cache?: StandaloneHtmlCache,
 ): Promise<StandaloneHtmlResult> {
   const resolvedRoot = path.resolve(rootPath)
   const assetsRoot = path.join(resolvedRoot, 'assets')
   const htmlPath = path.resolve(resolvedRoot, screenRelativePath)
   const htmlDir = path.dirname(htmlPath)
 
+  const readCachedUtf8 = async (targetPath: string): Promise<string> => {
+    const key = process.platform === 'win32' ? targetPath.toLowerCase() : targetPath
+    if (cache?.files.has(key)) {
+      const hit = cache.files.get(key)
+      if (hit === null || hit === undefined) {
+        throw new Error(`Missing cached file: ${targetPath}`)
+      }
+      return hit
+    }
+    try {
+      const content = await fs.readFile(targetPath, 'utf8')
+      cache?.files.set(key, content)
+      return content
+    } catch (err) {
+      cache?.files.set(key, null)
+      throw err
+    }
+  }
+
   const rawHtml = await fs.readFile(htmlPath, 'utf8')
   const resolvedIncludes = await resolveHtmlIncludes(rawHtml, htmlPath, resolvedRoot, {
     markIncludeRoots: false,
+    fileCache: cache?.files,
+    realRootPath: cache?.realRootPath,
   })
   let html = resolvedIncludes.html
   const assetFiles = new Set<string>()
@@ -149,7 +180,7 @@ export async function buildStandaloneHtml(
     const resolvedCss = path.resolve(htmlDir, href)
     if (!isInsideDir(assetsRoot, resolvedCss)) continue
     try {
-      let css = await fs.readFile(resolvedCss, 'utf8')
+      let css = await readCachedUtf8(resolvedCss)
       const cssDir = path.dirname(resolvedCss)
       css = css.replace(/url\((['"]?)([^)'"]+)\1\)/g, (orig, quote: string, target: string) => {
         if (/^(https?:|data:)/i.test(target.trim())) return orig

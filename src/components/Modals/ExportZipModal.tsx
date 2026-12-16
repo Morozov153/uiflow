@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useI18n } from '../../i18n'
-import type { ExportScale, ExportZipOptions, ScreenInfo } from '../../shared/types'
+import type {
+  ExportProgressEvent,
+  ExportScale,
+  ExportZipOptions,
+  ScreenInfo,
+} from '../../shared/types'
 import { CloseIcon, CubePackageIcon } from '../Icons'
 import { SlidingSegmentedControl } from '../SlidingSegmentedControl'
 
@@ -8,6 +13,8 @@ interface ExportZipModalProps {
   screens: ScreenInfo[]
   defaultScale: ExportScale
   isExporting: boolean
+  exportProgress?: ExportProgressEvent | null
+  onCancelExport?: () => void
   onExport: (options: ExportZipOptions) => Promise<void>
   onClose: () => void
 }
@@ -16,6 +23,8 @@ export function ExportZipModal({
   screens,
   defaultScale,
   isExporting,
+  exportProgress,
+  onCancelExport,
   onExport,
   onClose,
 }: ExportZipModalProps) {
@@ -159,14 +168,56 @@ export function ExportZipModal({
           </div>
         </div>
 
+        {isExporting && exportProgress && (
+          <div className="uf-export-modal-progress" role="status" aria-live="polite">
+            <div className="uf-export-progress-head">
+              <span className="uf-export-progress-title">
+                {exportProgress.phase === 'packaging'
+                  ? t('export.progressPackaging')
+                  : t('export.progressRendering', {
+                      current: Math.min(exportProgress.current, exportProgress.total),
+                      total: exportProgress.total,
+                    })}
+              </span>
+              <span className="uf-export-progress-pct">
+                {exportProgress.total > 0
+                  ? `${Math.min(100, Math.round((exportProgress.current / exportProgress.total) * 100))}%`
+                  : '0%'}
+              </span>
+            </div>
+            {exportProgress.screenTitle && exportProgress.phase === 'rendering' && (
+              <div className="uf-export-progress-sub">{exportProgress.screenTitle}</div>
+            )}
+            <div className="uf-export-progress-bar">
+              <div
+                className="uf-export-progress-fill"
+                style={{
+                  width: `${
+                    exportProgress.phase === 'packaging'
+                      ? 100
+                      : exportProgress.total > 0
+                        ? Math.max(4, Math.min(100, Math.round((exportProgress.current / exportProgress.total) * 100)))
+                        : 10
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
         <footer className="uf-modal-footer">
           <span className="uf-field-hint" />
           <div className="uf-modal-footer-actions">
             <button
               type="button"
               className="uf-btn-secondary"
-              disabled={isExporting}
-              onClick={onClose}
+              onClick={() => {
+                if (isExporting) {
+                  onCancelExport?.()
+                } else {
+                  onClose()
+                }
+              }}
             >
               {t('common.cancel')}
             </button>

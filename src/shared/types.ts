@@ -306,6 +306,17 @@ export interface ProjectState {
   serverBaseUrl: string
 }
 
+export type ExportProgressPhase = 'rendering' | 'packaging' | 'done' | 'canceled'
+
+export interface ExportProgressEvent {
+  kind: 'zip' | 'single' | 'copy'
+  phase: ExportProgressPhase
+  current: number
+  total: number
+  screenTitle?: string
+  cached?: boolean
+}
+
 export type WatcherEvent =
   | {
       type: 'screen-changed'
@@ -366,6 +377,8 @@ export interface UiflowApi {
   }) => Promise<{ bytes: number }>
   exportSingle: (options: ExportSingleOptions) => Promise<ExportResult>
   exportZip: (options: ExportZipOptions) => Promise<ExportResult>
+  cancelExport: () => Promise<void>
+  onExportProgress: (listener: (progress: ExportProgressEvent) => void) => () => void
   patchElement: (
     screenId: string,
     nodePath: string,

@@ -6,6 +6,7 @@ import type {
   CssTokenSwatch,
   EditorHistoryStatus,
   ElementPatchPayload,
+  ExportProgressEvent,
   ExportResult,
   ExportScale,
   ExportSingleOptions,
@@ -100,6 +101,16 @@ const api: UiflowApi = {
     ipcRenderer.invoke('export:single', options),
   exportZip: (options: ExportZipOptions): Promise<ExportResult> =>
     ipcRenderer.invoke('export:zip', options),
+  cancelExport: (): Promise<void> => ipcRenderer.invoke('export:cancel'),
+  onExportProgress: (listener: (progress: ExportProgressEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: ExportProgressEvent) => {
+      listener(payload)
+    }
+    ipcRenderer.on('uiflow:exportProgress', handler)
+    return () => {
+      ipcRenderer.removeListener('uiflow:exportProgress', handler)
+    }
+  },
   patchElement: (
     screenId: string,
     nodePath: string,

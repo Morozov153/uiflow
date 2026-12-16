@@ -481,4 +481,52 @@ describe('SettingsStore and WorkspaceServer', () => {
     await expect(pm.createPage('New Page')).rejects.toThrow(/pages\//i)
     await expect(pm.renamePage('screens', 'Renamed')).rejects.toThrow(/pages\//i)
   })
+
+  it('serves static workspace assets with ETag/304 while instantly returning fresh content after edits', async () => {
+    const dir = await createTempDir('uiflow-etag-')
+    const distDir = await createTempDir('uiflow-dist-cache-')
+    await fs.mkdir(path.join(dir, 'assets'), { recursive: true })
+    await fs.mkdir(path.join(distDir, 'assets'), { recursive: true })
+    const cssPath = path.join(dir, 'assets', 'tokens.css')
+    await fs.writeFile(cssPath, ':root { --brand: #111111; }\n', 'utf8')
+    await fs.writeFile(path.join(distDir, 'index.html'), '<html></html>', 'utf8')
+    await fs.writeFile(path.join(distDir, 'assets', 'index-abc123.js'), 'console.log(1)', 'utf8')
+
+    const server = new WorkspaceServer()
+    server.setAppDistDir(distDir)
+    await server.start()
+    try {
+      const baseUrl = server.setRootPath(dir)
+      const cssUrl = `${baseUrl}/assets/tokens.css`
+
+      const res1 = await fetch(cssUrl)
+      expect(res1.status).toBe(200)
+      expect(res1.headers.get('cache-control')).toBe('no-cache')
+      const etag1 = res1.headers.get('etag')
+      expect(etag1).toBeTruthy()
+      expect(await res1.text()).toContain('#111111')
+
+      // Revalidation with matching ETag returns 304 without body
+      const res304 = await fetch(cssUrl, { headers: { 'If-None-Match': etag1! } })
+      expect(res304.status).toBe(304)
+
+      // Modify CSS on disk -> ETag changes and server returns fresh 200 OK
+      await new Promise((r) => setTimeout(r, 25))
+      await fs.writeFile(cssPath, ':root { --brand: #ff0055; --extra: 1; }\n', 'utf8')
+      const res2 = await fetch(cssUrl, { headers: { 'If-None-Match': etag1! } })
+      expect(res2.status).toBe(200)
+      expect(res2.headers.get('etag')).not.toBe(etag1)
+      expect(await res2.text()).toContain('#ff0055')
+
+      // App hashed assets get immutable cache while index.html remains no-store
+      const appIndexUrl = server.getAppEntryUrl()
+      const appJsUrl = appIndexUrl.replace(/index\.html.*$/, 'assets/index-abc123.js')
+      const appIndexRes = await fetch(appIndexUrl)
+      expect(appIndexRes.headers.get('cache-control')).toBe('no-store')
+      const appJsRes = await fetch(appJsUrl)
+      expect(appJsRes.headers.get('cache-control')).toContain('immutable')
+    } finally {
+      await server.stop()
+    }
+  })
 })

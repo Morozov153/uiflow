@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import { AlignCenter, AlignLeft, AlignRight } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import type {
@@ -45,7 +45,7 @@ function normalizeColorInputValue(hexOrCss: string): string {
   return '#18181b'
 }
 
-export function PropertyInspector({
+export const PropertyInspector = memo(function PropertyInspector({
   layer,
   styles,
   tokens,
@@ -607,4 +607,4 @@ export function PropertyInspector({
       )}
     </aside>
   )
-}
+})

@@ -56,6 +56,7 @@ let workspaceServer: WorkspaceServer | null = null
 let watcher: ProjectWatcher | null = null
 let runtimeHeartbeat: RuntimeHeartbeat | null = null
 let auditService: BackgroundAuditService | null = null
+let exporterService: ScreenExporter | null = null
 
 function getRendererEntry(initialTheme: 'light' | 'dark', initialLocale: 'ru' | 'en'): {
   type: 'url' | 'file'
@@ -204,6 +205,7 @@ async function createMainWindow(
       // alive as a windowless zombie holding the single-instance lock after the user closes UIFlow.
       runtimeHeartbeat?.stopSync()
       void auditService?.stop()
+      exporterService?.dispose()
       for (const extraWin of BrowserWindow.getAllWindows()) {
         if (!extraWin.isDestroyed()) {
           extraWin.destroy()
@@ -346,6 +348,7 @@ if (!gotSingleInstanceLock) {
     })
 
     const exporter = new ScreenExporter()
+    exporterService = exporter
     const htmlPatcher = new HtmlPatchService((fullPath) =>
       watcher?.markInternalWrite(fullPath, 2000),
     )
@@ -402,6 +405,7 @@ if (!gotSingleInstanceLock) {
   app.on('before-quit', () => {
     runtimeHeartbeat?.stopSync()
     void auditService?.stop()
+    exporterService?.dispose()
     void watcher?.stop()
     void workspaceServer?.stop()
     for (const extraWin of BrowserWindow.getAllWindows()) {

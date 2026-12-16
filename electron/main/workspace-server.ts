@@ -145,9 +145,23 @@ const BRIDGE_SCRIPT_SOURCE = `(() => {
     }
   }
 
+  let sendLayersTimer = null;
+
   function sendLayers() {
+    if (sendLayersTimer) {
+      clearTimeout(sendLayersTimer);
+      sendLayersTimer = null;
+    }
     const tree = buildLayerTree(document.body, '', 0);
     postToParent({ type: 'layers', layers: tree });
+  }
+
+  function scheduleSendLayers(delayMs) {
+    if (sendLayersTimer) clearTimeout(sendLayersTimer);
+    sendLayersTimer = setTimeout(() => {
+      sendLayersTimer = null;
+      sendLayers();
+    }, delayMs);
   }
 
   function rgbToHex(raw) {
@@ -334,7 +348,11 @@ const BRIDGE_SCRIPT_SOURCE = `(() => {
         }
       }
       postToParent({ type: 'element-styles', styles: readElementStyles(el, msg.path) });
-      sendLayers();
+      if (typeof patch.visible === 'boolean') {
+        sendLayers();
+      } else {
+        scheduleSendLayers(200);
+      }
     } else if (msg.type === 'hit-test') {
       const raw = document.elementFromPoint(Number(msg.x) || 0, Number(msg.y) || 0);
       let candidate = raw instanceof Element ? raw : null;
@@ -448,13 +466,15 @@ function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
   return !relative.startsWith('..') && !path.isAbsolute(relative)
 }
 
-async function isRealPathInsideRoot(rootPath: string, candidatePath: string): Promise<boolean> {
+async function isRealPathInsideRoot(
+  rootPath: string,
+  candidatePath: string,
+  cachedRealRoot?: string | null,
+): Promise<boolean> {
   if (!isPathInsideRoot(rootPath, candidatePath)) return false
   try {
-    const [realRoot, realCandidate] = await Promise.all([
-      fs.realpath(rootPath),
-      fs.realpath(candidatePath),
-    ])
+    const realRoot = cachedRealRoot ?? (await fs.realpath(rootPath))
+    const realCandidate = await fs.realpath(candidatePath)
     return isPathInsideRoot(realRoot, realCandidate)
   } catch {
     return false
@@ -475,12 +495,15 @@ export class WorkspaceServer {
   private port = 0
   private appPort = 0
   private rootPath: string | null = null
+  private realRootPath: string | null = null
   private appDistDir: string | null = null
+  private realAppDistDir: string | null = null
   private token = crypto.randomBytes(16).toString('hex')
   private readonly appToken = crypto.randomBytes(16).toString('hex')
 
   setAppDistDir(distDir: string | null): void {
     this.appDistDir = distDir ? path.resolve(distDir) : null
+    this.realAppDistDir = null
   }
 
   getAppEntryUrl(params?: { theme?: string; locale?: string }): string {
@@ -530,8 +553,23 @@ export class WorkspaceServer {
 
   setRootPath(rootPath: string | null): string {
     this.rootPath = rootPath ? path.resolve(rootPath) : null
+    this.realRootPath = null
     this.token = crypto.randomBytes(16).toString('hex')
     return this.getBaseUrl()
+  }
+
+  private async getRealRootPath(): Promise<string | null> {
+    if (!this.rootPath) return null
+    if (this.realRootPath) return this.realRootPath
+    this.realRootPath = await fs.realpath(this.rootPath).catch(() => this.rootPath)
+    return this.realRootPath
+  }
+
+  private async getRealAppDistDir(): Promise<string | null> {
+    if (!this.appDistDir) return null
+    if (this.realAppDistDir) return this.realAppDistDir
+    this.realAppDistDir = await fs.realpath(this.appDistDir).catch(() => this.appDistDir)
+    return this.realAppDistDir
   }
 
   getBaseUrl(): string {
@@ -624,18 +662,20 @@ export class WorkspaceServer {
         res.end('Not Found')
         return
       }
-      if (!(await isRealPathInsideRoot(this.appDistDir, appTarget))) {
+      const cachedRealAppRoot = await this.getRealAppDistDir()
+      if (!(await isRealPathInsideRoot(this.appDistDir, appTarget, cachedRealAppRoot))) {
         res.writeHead(403)
         res.end('Forbidden')
         return
       }
       const ext = path.extname(appTarget).toLowerCase()
       const contentType = MIME_TYPES[ext] ?? 'application/octet-stream'
+      const isHashedAsset = appRel.startsWith('assets/')
       const data = await fs.readFile(appTarget)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Length': data.byteLength,
-        'Cache-Control': 'no-store',
+        'Cache-Control': isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-store',
       })
       res.end(req.method === 'HEAD' ? undefined : data)
     } catch (error) {
@@ -709,7 +749,8 @@ export class WorkspaceServer {
         res.end('Not Found')
         return
       }
-      if (!(await isRealPathInsideRoot(this.rootPath, targetPath))) {
+      const cachedRealRoot = await this.getRealRootPath()
+      if (!(await isRealPathInsideRoot(this.rootPath, targetPath, cachedRealRoot))) {
         res.writeHead(403)
         res.end('Forbidden')
         return
@@ -737,6 +778,7 @@ export class WorkspaceServer {
 
         const resolved = await resolveHtmlIncludes(rawHtml, includeSourcePath, this.rootPath, {
           markIncludeRoots: !isRaw,
+          realRootPath: cachedRealRoot ?? undefined,
         })
         let finalHtml = resolved.html
         if (safeHistoryBase) {
@@ -772,13 +814,24 @@ export class WorkspaceServer {
         return
       }
 
+      // Use ETag + no-cache so Chromium revalidates on reload (instant live-reload when CSS/images change)
+      // while skipping disk reads and payload transfer via 304 for unchanged fonts, CSS, and images.
+      const etag = `W/"${stat.size}-${Math.round(stat.mtimeMs)}"`
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, {
+          'Cache-Control': 'no-cache',
+          ETag: etag,
+        })
+        res.end()
+        return
+      }
+
       const data = await fs.readFile(targetPath)
       res.writeHead(200, {
         'Content-Type': contentType,
         'Content-Length': data.byteLength,
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
-        Pragma: 'no-cache',
-        Expires: '0',
+        'Cache-Control': 'no-cache',
+        ETag: etag,
       })
       res.end(req.method === 'HEAD' ? undefined : data)
     } catch (error) {

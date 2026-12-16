@@ -121,4 +121,34 @@ describe('zip-builder', () => {
     const inflated = zlib.inflateRawSync(zip.subarray(dataStart, dataStart + compSize)).toString('utf8')
     expect(inflated).toBe(sampleText)
   })
+
+  it('reuses request-scoped StandaloneHtmlCache across multiple screens cleanly', async () => {
+    const dir = await createTempDir('uiflow-zip-cache-')
+    await fs.mkdir(path.join(dir, 'assets'), { recursive: true })
+    await fs.mkdir(path.join(dir, 'components'), { recursive: true })
+    await fs.mkdir(path.join(dir, 'pages', 'page-1'), { recursive: true })
+
+    await fs.writeFile(path.join(dir, 'assets', 'tokens.css'), ':root { --c: #2563eb; }\n', 'utf8')
+    await fs.writeFile(path.join(dir, 'components', 'nav.html'), '<nav>{{title}}</nav>', 'utf8')
+    await fs.writeFile(
+      path.join(dir, 'pages', 'page-1', 'a.html'),
+      '<head><link rel="stylesheet" href="../../assets/tokens.css"></head><body><!-- @include ../../components/nav.html title="A" --></body>',
+      'utf8',
+    )
+    await fs.writeFile(
+      path.join(dir, 'pages', 'page-1', 'b.html'),
+      '<head><link rel="stylesheet" href="../../assets/tokens.css"></head><body><!-- @include ../../components/nav.html title="B" --></body>',
+      'utf8',
+    )
+
+    const cache = { files: new Map<string, string | null>() }
+    const [resA, resB] = await Promise.all([
+      buildStandaloneHtml(dir, 'pages/page-1/a.html', cache),
+      buildStandaloneHtml(dir, 'pages/page-1/b.html', cache),
+    ])
+    expect(resA.html.toString('utf8')).toContain('<nav>A</nav>')
+    expect(resB.html.toString('utf8')).toContain('<nav>B</nav>')
+    expect(resA.html.toString('utf8')).toContain('--c: #2563eb')
+    expect(cache.files.size).toBeGreaterThanOrEqual(2)
+  })
 })

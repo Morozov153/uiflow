@@ -168,6 +168,11 @@ export const en: TranslationDictionary = {
   'exportZip.optHandoffHint': 'Screen index, dimensions, extracted CSS token table, and asset list for AI coding agents',
   'exportZip.submit': 'Build & save ZIP',
   'exportZip.exporting': 'Exporting…',
+  'export.progressRendering': 'Rendering mockups ({current} of {total})',
+  'export.progressPackaging': 'Packaging ZIP archive…',
+  'export.progressSingle': 'Saving mockup…',
+  'export.progressCopy': 'Copying PNG…',
+  'export.canceled': 'Export canceled',
 
   'toast.pngCopied': 'PNG @{scale}x screenshot copied to clipboard',
   'toast.fileSaved': '{format} file saved successfully',

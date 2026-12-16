@@ -18,6 +18,7 @@ import {
   zoomAroundPoint,
 } from '../../shared/layout-algo'
 import type {
+  ArtboardPosition,
   LayoutMap,
   LintIssue,
   ProjectLintReport,
@@ -156,6 +157,8 @@ export function InfiniteCanvas({
   const [isDraggingArtboard, setIsDraggingArtboard] = useState(false)
   const [marqueeRect, setMarqueeRect] = useState<Rect | null>(null)
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([])
+  const [dragPositions, setDragPositions] = useState<Record<string, ArtboardPosition> | null>(null)
+  const [mountedBudget, setMountedBudget] = useState<number>(8)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [lintPopover, setLintPopover] = useState<LintPopoverState | null>(null)
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[] | null>(null)
@@ -164,6 +167,8 @@ export function InfiniteCanvas({
   cameraRef.current = camera
   const layoutRef = useRef(layout)
   layoutRef.current = layout
+  const dragPositionsRef = useRef(dragPositions)
+  dragPositionsRef.current = dragPositions
   const screensRef = useRef(screens)
   screensRef.current = screens
   const selectedIdsRef = useRef(selectedIds)
@@ -177,6 +182,19 @@ export function InfiniteCanvas({
   const fittedPageKeyRef = useRef<string>('')
   const pendingCameraRef = useRef<CameraState | null>(null)
   const cameraRafRef = useRef<number>(0)
+  const pendingDragRef = useRef<{
+    positions: Record<string, ArtboardPosition>
+    guides: SnapGuide[]
+  } | null>(null)
+  const dragRafRef = useRef<number>(0)
+  const pendingMarqueeRef = useRef<{ rect: Rect; ids: string[] } | null>(null)
+  const marqueeRafRef = useRef<number>(0)
+  const retainedFramesRef = useRef<Map<string, number>>(new Map())
+  const retainSeqRef = useRef<number>(0)
+
+  const handleOpenLintPopover = useCallback((screenId: string, x: number, y: number) => {
+    setLintPopover({ screenId, x, y })
+  }, [])
 
   const commitCameraNow = useCallback(
     (next: CameraState | ((prev: CameraState) => CameraState)) => {
@@ -217,8 +235,50 @@ export function InfiniteCanvas({
         cancelAnimationFrame(cameraRafRef.current)
         cameraRafRef.current = 0
       }
+      if (dragRafRef.current) {
+        cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = 0
+      }
+      if (marqueeRafRef.current) {
+        cancelAnimationFrame(marqueeRafRef.current)
+        marqueeRafRef.current = 0
+      }
     }
   }, [])
+
+  // Reset keep-alive LRU and progressively mount iframes in rAF batches on large pages (> 8 screens)
+  useEffect(() => {
+    retainedFramesRef.current.clear()
+    retainSeqRef.current = 0
+    if (screens.length <= 8) {
+      setMountedBudget(screens.length)
+      return
+    }
+    setMountedBudget(8)
+    let cancelled = false
+    let frameCount = 0
+    let rafId = 0
+    const step = () => {
+      if (cancelled) return
+      frameCount += 1
+      if (frameCount % 2 === 0) {
+        setMountedBudget((prev) => {
+          const next = Math.min(screens.length, prev + 4)
+          if (next < screens.length) {
+            rafId = requestAnimationFrame(step)
+          }
+          return next
+        })
+      } else {
+        rafId = requestAnimationFrame(step)
+      }
+    }
+    rafId = requestAnimationFrame(step)
+    return () => {
+      cancelled = true
+      if (rafId) cancelAnimationFrame(rafId)
+    }
+  }, [pageKey, screens.length])
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds])
   const selectedScreens = useMemo(
@@ -489,6 +549,7 @@ export function InfiniteCanvas({
         let worldDx = rawDx / cam.zoom
         let worldDy = rawDy / cam.zoom
 
+        let nextGuides: SnapGuide[] = []
         if (!event.altKey) {
           const movingSet = new Set(drag.screenIds)
           const staticRects: Rect[] = []
@@ -521,24 +582,32 @@ export function InfiniteCanvas({
             const snap = computeSnapDelta(movingBounds, staticRects, 8 / cam.zoom)
             worldDx += snap.dx
             worldDy += snap.dy
-            setSnapGuides(snap.guides)
-          } else {
-            setSnapGuides([])
+            nextGuides = snap.guides
           }
-        } else {
-          setSnapGuides([])
         }
 
-        const nextLayout: LayoutMap = { ...layoutRef.current }
+        const nextOverride: Record<string, ArtboardPosition> = {}
         for (const id of drag.screenIds) {
           const initPos = drag.initialPositions[id]
           if (!initPos) continue
-          nextLayout[id] = {
+          nextOverride[id] = {
             x: Math.round(initPos.x + worldDx),
             y: Math.round(initPos.y + worldDy),
           }
         }
-        onLayoutChange(nextLayout, false)
+        pendingDragRef.current = { positions: nextOverride, guides: nextGuides }
+        dragPositionsRef.current = nextOverride
+        if (!dragRafRef.current) {
+          dragRafRef.current = requestAnimationFrame(() => {
+            dragRafRef.current = 0
+            const payload = pendingDragRef.current
+            pendingDragRef.current = null
+            if (payload) {
+              setDragPositions(payload.positions)
+              setSnapGuides(payload.guides)
+            }
+          })
+        }
         return
       }
 
@@ -563,8 +632,6 @@ export function InfiniteCanvas({
         if (!marquee.moved) return
 
         const screenBox = normalizeRect(marquee.startScreen, currentScreen)
-        setMarqueeRect(screenBox)
-
         const cam = cameraRef.current
         const worldStart = screenToWorld({ x: screenBox.x, y: screenBox.y }, cam)
         const worldEnd = screenToWorld(
@@ -573,12 +640,26 @@ export function InfiniteCanvas({
         )
         const worldBox = normalizeRect(worldStart, worldEnd)
         const hits = findIntersectingScreens(worldBox, screensRef.current, layoutRef.current)
+        const nextIds = marquee.additive
+          ? Array.from(new Set([...marquee.baseSelection, ...hits]))
+          : hits
 
-        if (marquee.additive) {
-          const combined = Array.from(new Set([...marquee.baseSelection, ...hits]))
-          onSelectedIdsChange(combined)
-        } else {
-          onSelectedIdsChange(hits)
+        pendingMarqueeRef.current = { rect: screenBox, ids: nextIds }
+        if (!marqueeRafRef.current) {
+          marqueeRafRef.current = requestAnimationFrame(() => {
+            marqueeRafRef.current = 0
+            const payload = pendingMarqueeRef.current
+            pendingMarqueeRef.current = null
+            if (!payload) return
+            setMarqueeRect(payload.rect)
+            const prevIds = selectedIdsRef.current
+            const changed =
+              prevIds.length !== payload.ids.length ||
+              payload.ids.some((id, idx) => prevIds[idx] !== id)
+            if (changed) {
+              onSelectedIdsChange(payload.ids)
+            }
+          })
         }
       }
     }
@@ -606,10 +687,18 @@ export function InfiniteCanvas({
       const drag = dragSessionRef.current
       if (drag) {
         dragSessionRef.current = null
+        if (dragRafRef.current) {
+          cancelAnimationFrame(dragRafRef.current)
+          dragRafRef.current = 0
+        }
+        const finalOverride = pendingDragRef.current?.positions ?? dragPositionsRef.current
+        pendingDragRef.current = null
+        dragPositionsRef.current = null
         setIsDraggingArtboard(false)
+        setDragPositions(null)
         setSnapGuides([])
-        if (drag.moved) {
-          onLayoutChange(layoutRef.current, true)
+        if (drag.moved && finalOverride) {
+          onLayoutChange({ ...layoutRef.current, ...finalOverride }, true)
         }
         return
       }
@@ -617,6 +706,21 @@ export function InfiniteCanvas({
       const marquee = marqueeSessionRef.current
       if (marquee) {
         marqueeSessionRef.current = null
+        if (marqueeRafRef.current) {
+          cancelAnimationFrame(marqueeRafRef.current)
+          marqueeRafRef.current = 0
+        }
+        const pendingMarquee = pendingMarqueeRef.current
+        pendingMarqueeRef.current = null
+        if (pendingMarquee) {
+          const prevIds = selectedIdsRef.current
+          const changed =
+            prevIds.length !== pendingMarquee.ids.length ||
+            pendingMarquee.ids.some((id, idx) => prevIds[idx] !== id)
+          if (changed) {
+            onSelectedIdsChange(pendingMarquee.ids)
+          }
+        }
         setMarqueeRect(null)
         if (!marquee.moved && !marquee.additive) {
           onClearLayerSelection()
@@ -804,8 +908,12 @@ export function InfiniteCanvas({
   }, [camera.zoom])
 
   const screenRectsMeta = useMemo(() => {
-    return screens.map((screen) => {
-      const pos = layout[screen.id] ?? { x: 0, y: 0 }
+    const MAX_KEEP_ALIVE_FRAMES = 20
+    const viewCenterX = viewportSize.width / 2
+    const viewCenterY = viewportSize.height / 2
+
+    const items = screens.map((screen) => {
+      const pos = dragPositions?.[screen.id] ?? layout[screen.id] ?? { x: 0, y: 0 }
       const rect: Rect = {
         x: pos.x,
         y: pos.y,
@@ -823,17 +931,62 @@ export function InfiniteCanvas({
       const screenY = pos.y * camera.zoom + camera.y
       const screenW = screen.width * camera.zoom
       const screenH = screen.height * camera.zoom
+      const distSq =
+        (screenX + screenW / 2 - viewCenterX) ** 2 +
+        (screenY + screenH / 2 - viewCenterY) ** 2
       return {
         screen,
         pos,
         visible,
+        shouldMount: false,
         screenX,
         screenY,
         screenW,
         screenH,
+        distSq,
       }
     })
-  }, [camera, layout, screens, viewportSize.height, viewportSize.width])
+
+    // Prioritize visible screens closest to viewport center within progressive rAF mount budget
+    const visibleOrdered = items
+      .filter((item) => item.visible)
+      .sort((a, b) => a.distSq - b.distSq)
+    const allowedVisible = new Set<string>()
+    const budget = Math.max(1, mountedBudget)
+    for (let i = 0; i < visibleOrdered.length && i < budget; i += 1) {
+      const id = visibleOrdered[i].screen.id
+      allowedVisible.add(id)
+      retainSeqRef.current += 1
+      retainedFramesRef.current.set(id, retainSeqRef.current)
+    }
+
+    // Keep recently loaded off-screen iframes alive up to MAX_KEEP_ALIVE_FRAMES so short panning
+    // back and forth never destroys and reloads neighboring screens with skeleton flashes.
+    const validIds = new Set(screens.map((s) => s.id))
+    for (const id of [...retainedFramesRef.current.keys()]) {
+      if (!validIds.has(id)) {
+        retainedFramesRef.current.delete(id)
+      }
+    }
+    const maxRetained = Math.max(MAX_KEEP_ALIVE_FRAMES, allowedVisible.size)
+    if (retainedFramesRef.current.size > maxRetained) {
+      const evictable = [...retainedFramesRef.current.entries()]
+        .filter(([id]) => !allowedVisible.has(id))
+        .sort((a, b) => a[1] - b[1])
+      let excess = retainedFramesRef.current.size - maxRetained
+      for (const [id] of evictable) {
+        if (excess <= 0) break
+        retainedFramesRef.current.delete(id)
+        excess -= 1
+      }
+    }
+
+    for (const item of items) {
+      item.shouldMount = allowedVisible.has(item.screen.id) || retainedFramesRef.current.has(item.screen.id)
+    }
+
+    return items
+  }, [camera, dragPositions, layout, mountedBudget, screens, viewportSize.height, viewportSize.width])
 
   const cursorClass = isPanning
     ? 'is-panning'
@@ -882,7 +1035,7 @@ export function InfiniteCanvas({
               transform: `translate(${camera.x.toFixed(2)}px, ${camera.y.toFixed(2)}px) scale(${camera.zoom})`,
             }}
           >
-            {screenRectsMeta.map(({ screen, pos, visible }) => {
+            {screenRectsMeta.map(({ screen, pos, shouldMount }) => {
               const isSelected = selectedSet.has(screen.id)
               const isHovered = hoveredScreenId === screen.id
               const screenHoveredLayer =
@@ -901,7 +1054,7 @@ export function InfiniteCanvas({
                   zoom={frameZoom}
                   isSelected={isSelected}
                   isHovered={isHovered}
-                  isVisibleInViewport={visible}
+                  isVisibleInViewport={shouldMount}
                   hoveredLayer={screenHoveredLayer}
                   selectedLayer={screenSelectedLayer}
                   isInlineEditing={inlineEditingScreenId === screen.id}
@@ -979,7 +1132,7 @@ export function InfiniteCanvas({
                   )}
                   onHeaderMouseDown={handleArtboardHeaderMouseDown}
                   onHoverChange={setHoveredScreenId}
-                  onOpenLintPopover={(screenId, x, y) => setLintPopover({ screenId, x, y })}
+                  onOpenLintPopover={handleOpenLintPopover}
                 />
               )
             })}

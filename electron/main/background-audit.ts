@@ -317,18 +317,29 @@ export class BackgroundAuditService {
     this.isProcessing = true
     this.callbacks.onReportUpdated(this.getReport())
 
+    let hasDirtyResults = false
+    let lastReportEmitAt = 0
+
     try {
+      const initialProject = this.activeProject
+      if (!initialProject) return
+
+      // Load token palette, lint rules, and context signature ONCE per queue run
+      const [palette, rules] = await Promise.all([
+        loadDesignTokenPalette(initialProject.rootPath),
+        loadLintRules(initialProject.rootPath),
+      ])
+      const contextSig = await this.computeContextSignature(initialProject.rootPath, palette, rules)
+      const realRootPath = await fs
+        .realpath(path.resolve(initialProject.rootPath))
+        .catch(() => path.resolve(initialProject.rootPath))
+      const includeFileCache = new Map<string, string | null>()
+
       while (this.queue.length > 0 && runGeneration === this.generation && this.activeProject) {
         const project = this.activeProject
         const screenId = this.queue.shift()!
         const screen = project.screens.find((s) => s.id === screenId)
         if (!screen) continue
-
-        const [palette, rules] = await Promise.all([
-          loadDesignTokenPalette(project.rootPath),
-          loadLintRules(project.rootPath),
-        ])
-        const contextSig = await this.computeContextSignature(project.rootPath, palette, rules)
 
         const fullHtmlPath = path.resolve(project.rootPath, screen.relativePath)
         let rawHtml: string
@@ -340,6 +351,8 @@ export class BackgroundAuditService {
 
         const resolved = await resolveHtmlIncludes(rawHtml, fullHtmlPath, project.rootPath, {
           markIncludeRoots: false,
+          fileCache: includeFileCache,
+          realRootPath,
         })
         const contentHash = crypto
           .createHash('sha1')
@@ -364,14 +377,23 @@ export class BackgroundAuditService {
           if (result) {
             this.cacheHashes.set(screen.id, contentHash)
             this.resultsByScreen.set(screen.id, result)
-            await this.writeLintReportFile(project.rootPath)
-            this.callbacks.onReportUpdated(this.getReport())
+            hasDirtyResults = true
+            const now = Date.now()
+            if (now - lastReportEmitAt >= 300) {
+              lastReportEmitAt = now
+              this.callbacks.onReportUpdated(this.getReport())
+            }
           }
         } catch {
           // keep queue moving even if a single broken screen fails to render
         }
       }
     } finally {
+      // Flush lint-report.md BEFORE clearing isProcessing so isAuditing === false always
+      // guarantees an up-to-date .uiflow/lint-report.md on disk.
+      if (this.activeProject && runGeneration === this.generation && (hasDirtyResults || this.queue.length === 0)) {
+        await this.writeLintReportFile(this.activeProject.rootPath).catch(() => {})
+      }
       this.isProcessing = false
       if (
         this.activeProject &&
@@ -382,7 +404,6 @@ export class BackgroundAuditService {
         return
       }
       if (this.activeProject && runGeneration === this.generation) {
-        await this.writeLintReportFile(this.activeProject.rootPath).catch(() => {})
         this.callbacks.onReportUpdated(this.getReport())
       }
       if (this.queue.length === 0) {

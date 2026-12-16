@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { memo, useRef, useState } from 'react'
 import { useI18n } from '../../i18n'
 import type { LayerNode, ProjectState, ScreenInfo, SelectedLayerRef } from '../../shared/types'
 import { ChevronDownIcon, CollapseUpIcon, PlusIcon } from '../Icons'
@@ -26,7 +26,7 @@ interface SidebarProps {
   onToggleLayerVisibility: (screenId: string, layerPath: string, nextVisible: boolean) => void
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   project,
   activePageSlug,
   visibleScreens,
@@ -168,4 +168,4 @@ export function Sidebar({
       </footer>
     </aside>
   )
-}
+})
