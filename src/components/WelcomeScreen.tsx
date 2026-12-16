@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import { useI18n } from '../i18n'
 import type { RecentProject } from '../shared/types'
 import {
@@ -20,6 +20,7 @@ interface WelcomeScreenProps {
   onPickFolder: () => void
   onOpenRecent: (projectPath: string) => void
   onTogglePinRecent: (projectPath: string) => void
+  onReorderRecent: (orderedPaths: string[]) => void
   onEditRecent: (projectPath: string) => void
   onRemoveRecent: (projectPath: string) => void
 }
@@ -84,23 +85,146 @@ export function WelcomeScreen({
   onPickFolder,
   onOpenRecent,
   onTogglePinRecent,
+  onReorderRecent,
   onEditRecent,
   onRemoveRecent,
 }: WelcomeScreenProps) {
   const { locale, t } = useI18n()
   const [searchQuery, setSearchQuery] = useState('')
+  const [draggingPath, setDraggingPath] = useState<string | null>(null)
+  const [forbiddenTargetPath, setForbiddenTargetPath] = useState<string | null>(null)
+  const [dragPreviewOrder, setDragPreviewOrder] = useState<RecentProject[] | null>(null)
+  const stageRef = useRef<HTMLElement | null>(null)
+  const dragOrderRef = useRef<RecentProject[] | null>(null)
+  const suppressClickRef = useRef(false)
+  const cleanupDragRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.()
+    }
+  }, [])
+
+  const isSearching = searchQuery.trim().length > 0
+  const canReorder = !isOpening && !isSearching && recentProjects.length > 1
 
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    if (!q) return recentProjects
+    if (!q) return dragPreviewOrder ?? recentProjects
     return recentProjects.filter(
       (proj) =>
         proj.name.toLowerCase().includes(q) || proj.path.toLowerCase().includes(q),
     )
-  }, [recentProjects, searchQuery])
+  }, [dragPreviewOrder, recentProjects, searchQuery])
+
+  const handleCardMouseDown = (
+    event: ReactMouseEvent<HTMLDivElement>,
+    proj: RecentProject,
+  ) => {
+    if (event.button !== 0 || !canReorder) return
+    const targetEl = event.target as HTMLElement | null
+    if (targetEl?.closest('button')) return
+
+    cleanupDragRef.current?.()
+
+    const startX = event.clientX
+    const startY = event.clientY
+    const dragPath = proj.path
+    const dragPinned = Boolean(proj.pinned)
+    const initialOrder = [...recentProjects]
+    let active = false
+
+    const handleMove = (moveEvent: MouseEvent) => {
+      if (!active) {
+        const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY)
+        if (dist <= 6) return
+        active = true
+        suppressClickRef.current = true
+        dragOrderRef.current = [...initialOrder]
+        setDraggingPath(dragPath)
+        setDragPreviewOrder([...initialOrder])
+      }
+
+      moveEvent.preventDefault()
+
+      // Gentle vertical auto-scroll if the welcome stage is scrollable
+      const stage = stageRef.current
+      if (stage) {
+        const rect = stage.getBoundingClientRect()
+        const edge = 48
+        if (moveEvent.clientY < rect.top + edge) {
+          stage.scrollTop -= 12
+        } else if (moveEvent.clientY > rect.bottom - edge) {
+          stage.scrollTop += 12
+        }
+      }
+
+      const hovered = document
+        .elementFromPoint(moveEvent.clientX, moveEvent.clientY)
+        ?.closest<HTMLElement>('[data-project-path]')
+      const targetPath = hovered?.dataset.projectPath
+      if (!hovered || !targetPath || targetPath === dragPath) {
+        setForbiddenTargetPath(null)
+        return
+      }
+
+      const targetPinned = hovered.dataset.projectPinned === 'true'
+      if (targetPinned !== dragPinned) {
+        // Enforce pinned/unpinned boundary: unpinned cards cannot enter pinned zone and vice versa
+        setForbiddenTargetPath(targetPath)
+        return
+      }
+
+      setForbiddenTargetPath(null)
+      const currentOrder = dragOrderRef.current
+      if (!currentOrder) return
+      const fromIdx = currentOrder.findIndex((item) => item.path === dragPath)
+      const toIdx = currentOrder.findIndex((item) => item.path === targetPath)
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return
+
+      const nextOrder = [...currentOrder]
+      const [moved] = nextOrder.splice(fromIdx, 1)
+      nextOrder.splice(toIdx, 0, moved)
+      dragOrderRef.current = nextOrder
+      setDragPreviewOrder(nextOrder)
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', handleMove)
+      window.removeEventListener('mouseup', handleFinish)
+      window.removeEventListener('blur', handleFinish)
+      cleanupDragRef.current = null
+    }
+
+    const handleFinish = () => {
+      cleanup()
+      if (!active) return
+      const finalOrder = dragOrderRef.current
+      dragOrderRef.current = null
+      setDraggingPath(null)
+      setForbiddenTargetPath(null)
+      setDragPreviewOrder(null)
+
+      if (
+        finalOrder &&
+        finalOrder.some((item, idx) => item.path !== initialOrder[idx]?.path)
+      ) {
+        onReorderRecent(finalOrder.map((item) => item.path))
+      }
+
+      window.requestAnimationFrame(() => {
+        suppressClickRef.current = false
+      })
+    }
+
+    cleanupDragRef.current = cleanup
+    window.addEventListener('mousemove', handleMove)
+    window.addEventListener('mouseup', handleFinish)
+    window.addEventListener('blur', handleFinish)
+  }
 
   return (
-    <main className="uf-welcome-stage" data-layer="Welcome Stage">
+    <main ref={stageRef} className="uf-welcome-stage" data-layer="Welcome Stage">
       <div className="uf-welcome-container">
         <section className="uf-welcome-hero" data-layer="Hero Panel">
           <div className="uf-welcome-hero-copy">
@@ -166,17 +290,29 @@ export function WelcomeScreen({
           ) : filteredProjects.length === 0 ? (
             <div className="uf-recent-empty-box">{t('welcome.recentNoMatches')}</div>
           ) : (
-            <div className="uf-projects-grid">
+            <div
+              className={`uf-projects-grid ${draggingPath ? 'is-reordering' : ''} ${
+                forbiddenTargetPath ? 'is-forbidden' : ''
+              }`}
+            >
               {filteredProjects.map((proj) => {
                 const previews = proj.previews ?? []
+                const isDragging = draggingPath === proj.path
+                const isForbiddenTarget = forbiddenTargetPath === proj.path
                 return (
                   <div
                     key={proj.path}
-                    className={`uf-project-card ${proj.pinned ? 'is-pinned' : ''}`}
+                    data-project-path={proj.path}
+                    data-project-pinned={proj.pinned ? 'true' : 'false'}
+                    className={`uf-project-card ${proj.pinned ? 'is-pinned' : ''} ${
+                      isDragging ? 'is-dragging' : ''
+                    } ${isForbiddenTarget ? 'is-drop-forbidden' : ''}`}
                     role="button"
                     tabIndex={0}
                     title={proj.path}
+                    onMouseDown={(event) => handleCardMouseDown(event, proj)}
                     onClick={() => {
+                      if (suppressClickRef.current) return
                       if (!isOpening) onOpenRecent(proj.path)
                     }}
                     onKeyDown={(event) => {
@@ -246,6 +382,7 @@ export function WelcomeScreen({
                                 src={thumb.dataUrl}
                                 alt={thumb.label}
                                 loading="lazy"
+                                draggable={false}
                               />
                             </div>
                           </div>

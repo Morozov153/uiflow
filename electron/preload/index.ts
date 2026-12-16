@@ -53,6 +53,8 @@ const api: UiflowApi = {
     ipcRenderer.invoke('recent:remove', projectPath),
   togglePinRecentProject: (projectPath: string): Promise<RecentProject[]> =>
     ipcRenderer.invoke('recent:togglePin', projectPath),
+  reorderRecentProjects: (orderedPaths: string[]): Promise<RecentProject[]> =>
+    ipcRenderer.invoke('recent:reorder', orderedPaths),
   readProjectCardMeta: (folderPath: string): Promise<ProjectCardMeta> =>
     ipcRenderer.invoke('project:readCardMeta', folderPath),
   updateRecentProject: (

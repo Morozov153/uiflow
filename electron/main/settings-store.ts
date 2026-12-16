@@ -58,14 +58,26 @@ function sanitizeSettings(raw: Partial<AppSettings> | undefined): AppSettings {
   }
 }
 
-function sortRecentProjects(list: RecentProject[]): RecentProject[] {
-  return [...list].sort((a, b) => {
-    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))
-    if (pinDiff !== 0) return pinDiff
-    const timeA = Date.parse(a.lastOpenedAt) || 0
-    const timeB = Date.parse(b.lastOpenedAt) || 0
-    return timeB - timeA
-  })
+function groupRecentProjects(list: RecentProject[]): RecentProject[] {
+  const pinned: RecentProject[] = []
+  const unpinned: RecentProject[] = []
+  for (const item of list) {
+    if (item.pinned) {
+      pinned.push(item)
+    } else {
+      unpinned.push(item)
+    }
+  }
+  return [...pinned, ...unpinned]
+}
+
+function insertByRecency(list: RecentProject[], item: RecentProject): RecentProject[] {
+  const itemTime = Date.parse(item.lastOpenedAt) || 0
+  const insertIdx = list.findIndex((existing) => (Date.parse(existing.lastOpenedAt) || 0) <= itemTime)
+  if (insertIdx === -1) {
+    return [...list, item]
+  }
+  return [...list.slice(0, insertIdx), item, ...list.slice(insertIdx)]
 }
 
 function sanitizeRecentProjects(raw: unknown): RecentProject[] {
@@ -95,7 +107,7 @@ function sanitizeRecentProjects(raw: unknown): RecentProject[] {
     })
     if (result.length >= MAX_RECENT_PROJECTS) break
   }
-  return sortRecentProjects(result)
+  return groupRecentProjects(result)
 }
 
 export class SettingsStore {
@@ -194,7 +206,11 @@ export class SettingsStore {
         pageCount: entry.pageCount ?? existing?.pageCount,
         screenCount: entry.screenCount ?? existing?.screenCount,
       }
-      const nextList = sortRecentProjects([nextItem, ...filtered]).slice(0, MAX_RECENT_PROJECTS)
+      const pinned = filtered.filter((item) => Boolean(item.pinned))
+      const unpinned = filtered.filter((item) => !item.pinned)
+      const nextList = (
+        isPinned ? [nextItem, ...pinned, ...unpinned] : [...pinned, nextItem, ...unpinned]
+      ).slice(0, MAX_RECENT_PROJECTS)
       await this.save({ ...data, recentProjects: nextList })
       return nextList.map((item) => ({ ...item }))
     })
@@ -204,15 +220,57 @@ export class SettingsStore {
     return this.enqueue(async () => {
       const data = await this.load()
       const targetKey = normalizePathKey(projectPath)
-      const nextList = sortRecentProjects(
-        data.recentProjects.map((item) => {
-          if (normalizePathKey(item.path) !== targetKey) return item
-          return {
-            ...item,
-            pinned: item.pinned ? undefined : true,
-          }
-        }),
+      const target = data.recentProjects.find((item) => normalizePathKey(item.path) === targetKey)
+      if (!target) {
+        return data.recentProjects.map((item) => ({ ...item }))
+      }
+      const remaining = data.recentProjects.filter(
+        (item) => normalizePathKey(item.path) !== targetKey,
       )
+      const pinned = remaining.filter((item) => Boolean(item.pinned))
+      const unpinned = remaining.filter((item) => !item.pinned)
+      const toggled: RecentProject = {
+        ...target,
+        pinned: target.pinned ? undefined : true,
+      }
+      const nextList = toggled.pinned
+        ? [toggled, ...pinned, ...unpinned]
+        : [...pinned, ...insertByRecency(unpinned, toggled)]
+      await this.save({ ...data, recentProjects: nextList })
+      return nextList.map((item) => ({ ...item }))
+    })
+  }
+
+  async reorderRecentProjects(orderedPaths: string[]): Promise<RecentProject[]> {
+    return this.enqueue(async () => {
+      const data = await this.load()
+      if (orderedPaths.length === 0 || data.recentProjects.length <= 1) {
+        return data.recentProjects.map((item) => ({ ...item }))
+      }
+      const orderIndex = new Map<string, number>()
+      orderedPaths.forEach((p, idx) => {
+        const key = normalizePathKey(p)
+        if (!orderIndex.has(key)) {
+          orderIndex.set(key, idx)
+        }
+      })
+
+      const reorderGroup = (group: RecentProject[]): RecentProject[] =>
+        group
+          .map((item, originalIdx) => ({
+            item,
+            originalIdx,
+            desiredIdx: orderIndex.get(normalizePathKey(item.path)) ?? Number.MAX_SAFE_INTEGER,
+          }))
+          .sort((a, b) => {
+            if (a.desiredIdx !== b.desiredIdx) return a.desiredIdx - b.desiredIdx
+            return a.originalIdx - b.originalIdx
+          })
+          .map((entry) => entry.item)
+
+      const pinned = data.recentProjects.filter((item) => Boolean(item.pinned))
+      const unpinned = data.recentProjects.filter((item) => !item.pinned)
+      const nextList = [...reorderGroup(pinned), ...reorderGroup(unpinned)]
       await this.save({ ...data, recentProjects: nextList })
       return nextList.map((item) => ({ ...item }))
     })
@@ -228,11 +286,10 @@ export class SettingsStore {
       const oldKey = normalizePathKey(oldProjectPath)
       const resolvedNext = path.resolve(nextProjectPath)
       const nextKey = normalizePathKey(resolvedNext)
-      const existing = data.recentProjects.find((item) => normalizePathKey(item.path) === oldKey)
-      const filtered = data.recentProjects.filter((item) => {
-        const key = normalizePathKey(item.path)
-        return key !== oldKey && key !== nextKey
-      })
+      const existingIdx = data.recentProjects.findIndex(
+        (item) => normalizePathKey(item.path) === oldKey,
+      )
+      const existing = existingIdx >= 0 ? data.recentProjects[existingIdx] : undefined
       const updatedItem: RecentProject = {
         path: resolvedNext,
         name: nextName.trim() || path.basename(resolvedNext),
@@ -241,7 +298,27 @@ export class SettingsStore {
         pageCount: existing?.pageCount,
         screenCount: existing?.screenCount,
       }
-      const nextList = sortRecentProjects([updatedItem, ...filtered]).slice(0, MAX_RECENT_PROJECTS)
+      let nextList: RecentProject[]
+      if (existingIdx >= 0) {
+        nextList = []
+        for (let i = 0; i < data.recentProjects.length; i += 1) {
+          if (i === existingIdx) {
+            nextList.push(updatedItem)
+            continue
+          }
+          const item = data.recentProjects[i]
+          if (normalizePathKey(item.path) === nextKey) continue
+          nextList.push(item)
+        }
+        nextList = groupRecentProjects(nextList).slice(0, MAX_RECENT_PROJECTS)
+      } else {
+        const filtered = data.recentProjects.filter(
+          (item) => normalizePathKey(item.path) !== nextKey,
+        )
+        const pinned = filtered.filter((item) => Boolean(item.pinned))
+        const unpinned = filtered.filter((item) => !item.pinned)
+        nextList = [...pinned, updatedItem, ...unpinned].slice(0, MAX_RECENT_PROJECTS)
+      }
       await this.save({ ...data, recentProjects: nextList })
       return nextList.map((item) => ({ ...item }))
     })

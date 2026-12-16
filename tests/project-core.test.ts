@@ -401,6 +401,37 @@ describe('SettingsStore and WorkspaceServer', () => {
     expect(unpinned[0].name).toBe('Beta')
   })
 
+  it('reorders recent projects within pinned and unpinned groups without crossing the pin boundary', async () => {
+    const userDataDir = await createTempDir('uiflow-settings-reorder-')
+    const store = new SettingsStore(userDataDir)
+
+    await store.recordRecentProject({ path: 'B:\\proj\\p1', name: 'P1' })
+    await store.recordRecentProject({ path: 'B:\\proj\\p2', name: 'P2' })
+    await store.recordRecentProject({ path: 'B:\\proj\\u1', name: 'U1' })
+    await store.recordRecentProject({ path: 'B:\\proj\\u2', name: 'U2' })
+    await store.togglePinRecentProject('B:\\proj\\p1')
+    await store.togglePinRecentProject('B:\\proj\\p2')
+
+    // Initial grouped order: [P2(pin), P1(pin), U2, U1]
+    let list = await store.getRecentProjects()
+    expect(list.map((p) => p.name)).toEqual(['P2', 'P1', 'U2', 'U1'])
+
+    // Reorder inside each group and attempt to place U1 before P1 (must be blocked by pin barrier)
+    list = await store.reorderRecentProjects([
+      'B:\\proj\\u1',
+      'B:\\proj\\p1',
+      'B:\\proj\\p2',
+      'B:\\proj\\u2',
+    ])
+    expect(list.map((p) => p.name)).toEqual(['P1', 'P2', 'U1', 'U2'])
+    expect(list.slice(0, 2).every((p) => p.pinned)).toBe(true)
+    expect(list.slice(2).every((p) => !p.pinned)).toBe(true)
+
+    // Manual order persists across disk reload
+    const reloaded = await new SettingsStore(userDataDir).getRecentProjects()
+    expect(reloaded.map((p) => p.name)).toEqual(['P1', 'P2', 'U1', 'U2'])
+  })
+
   it('preserves existing screen version stamps when creating or deleting another page', async () => {
     const dir = await createTempDir('uiflow-page-no-flicker-')
     const pm = createTestProjectManager()

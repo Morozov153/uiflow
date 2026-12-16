@@ -544,6 +544,39 @@ function AppShell() {
     setRecentProjects(updated)
   }, [])
 
+  const handleReorderRecent = useCallback(async (orderedPaths: string[]) => {
+    const api = window.uiflow
+    if (!api || orderedPaths.length === 0) return
+    const orderIndex = new Map<string, number>()
+    orderedPaths.forEach((p, idx) => {
+      const key = p.toLowerCase()
+      if (!orderIndex.has(key)) orderIndex.set(key, idx)
+    })
+    setRecentProjects((prev) => {
+      const sortGroup = (group: RecentProject[]) =>
+        group
+          .map((item, originalIdx) => ({
+            item,
+            originalIdx,
+            desiredIdx: orderIndex.get(item.path.toLowerCase()) ?? Number.MAX_SAFE_INTEGER,
+          }))
+          .sort((a, b) =>
+            a.desiredIdx !== b.desiredIdx ? a.desiredIdx - b.desiredIdx : a.originalIdx - b.originalIdx,
+          )
+          .map((entry) => entry.item)
+      const pinned = prev.filter((item) => Boolean(item.pinned))
+      const unpinned = prev.filter((item) => !item.pinned)
+      return [...sortGroup(pinned), ...sortGroup(unpinned)]
+    })
+    try {
+      const updated = await api.reorderRecentProjects(orderedPaths)
+      setRecentProjects(updated)
+    } catch {
+      const fallback = await api.getRecentProjects().catch(() => null)
+      if (fallback) setRecentProjects(fallback)
+    }
+  }, [])
+
   const handleEditRecent = useCallback(
     async (projectPath: string) => {
       const api = window.uiflow
@@ -1426,6 +1459,7 @@ function AppShell() {
           onPickFolder={handlePickFolder}
           onOpenRecent={openFolderByPath}
           onTogglePinRecent={(projectPath) => void handleTogglePinRecent(projectPath)}
+          onReorderRecent={(orderedPaths) => void handleReorderRecent(orderedPaths)}
           onEditRecent={(projectPath) => void handleEditRecent(projectPath)}
           onRemoveRecent={handleRemoveRecent}
         />

@@ -1115,11 +1115,48 @@ html.is-window-resizing *::after {
   padding: 0;
   position: relative;
   cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease,
+    transform 140ms ease,
+    opacity 140ms ease;
 }
 
 .uf-project-card:hover {
   border-color: var(--color-border-strong);
   box-shadow: var(--shadow-md);
+}
+
+.uf-projects-grid.is-reordering {
+  user-select: none;
+  cursor: grabbing;
+}
+
+.uf-projects-grid.is-reordering .uf-project-card {
+  cursor: grabbing;
+}
+
+.uf-projects-grid.is-reordering.is-forbidden,
+.uf-projects-grid.is-reordering.is-forbidden .uf-project-card {
+  cursor: not-allowed;
+}
+
+.uf-projects-grid.is-reordering .uf-project-card-action-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.uf-project-card.is-dragging {
+  opacity: 0.72;
+  transform: scale(0.985);
+  border-color: var(--color-selection);
+  box-shadow: 0 0 0 2px var(--color-selection-soft), var(--shadow-lg);
+  z-index: 5;
+}
+
+.uf-project-card.is-drop-forbidden {
+  border-color: var(--color-danger, #e5534b);
+  box-shadow: 0 0 0 2px rgba(229, 83, 75, 0.22), var(--shadow-sm);
 }
 
 .uf-project-card-pin {

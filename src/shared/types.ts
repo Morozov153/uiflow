@@ -347,6 +347,7 @@ export interface UiflowApi {
   getRecentProjects: () => Promise<RecentProject[]>
   removeRecentProject: (projectPath: string) => Promise<RecentProject[]>
   togglePinRecentProject: (projectPath: string) => Promise<RecentProject[]>
+  reorderRecentProjects: (orderedPaths: string[]) => Promise<RecentProject[]>
   readProjectCardMeta: (folderPath: string) => Promise<ProjectCardMeta>
   updateRecentProject: (
     oldFolderPath: string,

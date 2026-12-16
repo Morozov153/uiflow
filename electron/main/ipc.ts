@@ -322,6 +322,17 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
   )
 
   handle(
+    'recent:reorder',
+    async (_event, orderedPaths: string[]): Promise<RecentProject[]> => {
+      const safePaths = Array.isArray(orderedPaths)
+        ? orderedPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+        : []
+      const list = await settingsStore.reorderRecentProjects(safePaths)
+      return enrichRecentProjects(list)
+    },
+  )
+
+  handle(
     'project:readCardMeta',
     async (_event, folderPath: string): Promise<ProjectCardMeta> => {
       const resolved = path.resolve(folderPath)
