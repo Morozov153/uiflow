@@ -22,7 +22,7 @@ export class RuntimeHeartbeat {
   private features: RuntimeStatusFile['features']
 
   constructor(
-    appVersion = '1.0.0',
+    appVersion = '1.0.2',
     features: RuntimeStatusFile['features'] = {
       linter: true,
       autoPreviews: true,

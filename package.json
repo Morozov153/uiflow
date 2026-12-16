@@ -1,6 +1,6 @@
 {
   "name": "uiflow",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "private": true,
   "description": "Локальная AI-first среда для создания, просмотра и handoff HTML-макетов без лимитов и MCP",
   "author": "Denis Morozov",

@@ -11,7 +11,7 @@ exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== 'win32') return
 
   const productFilename = context.packager.appInfo.productFilename
-  const version = context.packager.appInfo.version || '1.0.0'
+  const version = context.packager.appInfo.version || '1.0.2'
   const exePath = path.join(context.appOutDir, `${productFilename}.exe`)
   const iconPath = path.resolve(context.packager.projectDir, 'build', 'icon.ico')
 
