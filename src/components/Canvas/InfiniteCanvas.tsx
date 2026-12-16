@@ -15,6 +15,7 @@ import {
   normalizeRect,
   screenToWorld,
   tidyUpLayout,
+  worldToScreen,
   zoomAroundPoint,
 } from '../../shared/layout-algo'
 import type {
@@ -81,8 +82,10 @@ interface PanSession {
 
 interface MarqueeSession {
   startScreen: Point
+  startWorld: Point
   currentScreen: Point
   additive: boolean
+  effectiveAdditive: boolean
   baseSelection: string[]
   moved: boolean
 }
@@ -105,14 +108,15 @@ function isMultiSelectModifier(
   event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
   style: SelectionStyle,
 ): boolean {
-  return style === 'windows' ? event.ctrlKey || event.metaKey : event.shiftKey
+  if (event.ctrlKey || event.metaKey) return true
+  return style === 'figma' && event.shiftKey
 }
 
 function isDeepSelectModifier(
   event: { ctrlKey: boolean; metaKey: boolean; altKey: boolean },
-  style: SelectionStyle,
+  _style: SelectionStyle,
 ): boolean {
-  return style === 'windows' ? event.altKey : event.ctrlKey || event.metaKey
+  return event.altKey
 }
 
 export function InfiniteCanvas({
@@ -175,6 +179,8 @@ export function InfiniteCanvas({
   selectedIdsRef.current = selectedIds
   const selectedLayerRef = useRef(selectedLayer)
   selectedLayerRef.current = selectedLayer
+  const selectionStyleRef = useRef(selectionStyle)
+  selectionStyleRef.current = selectionStyle
 
   const panSessionRef = useRef<PanSession | null>(null)
   const marqueeSessionRef = useRef<MarqueeSession | null>(null)
@@ -189,6 +195,8 @@ export function InfiniteCanvas({
   const dragRafRef = useRef<number>(0)
   const pendingMarqueeRef = useRef<{ rect: Rect; ids: string[] } | null>(null)
   const marqueeRafRef = useRef<number>(0)
+  const marqueeEdgeRafRef = useRef<number>(0)
+  const marqueeEdgeLastTsRef = useRef<number>(0)
   const retainedFramesRef = useRef<Map<string, number>>(new Map())
   const retainSeqRef = useRef<number>(0)
 
@@ -242,6 +250,10 @@ export function InfiniteCanvas({
       if (marqueeRafRef.current) {
         cancelAnimationFrame(marqueeRafRef.current)
         marqueeRafRef.current = 0
+      }
+      if (marqueeEdgeRafRef.current) {
+        cancelAnimationFrame(marqueeEdgeRafRef.current)
+        marqueeEdgeRafRef.current = 0
       }
     }
   }, [])
@@ -618,6 +630,9 @@ export function InfiniteCanvas({
           x: event.clientX - rect.left,
           y: event.clientY - rect.top,
         }
+        marquee.effectiveAdditive =
+          marquee.additive || isMultiSelectModifier(event, selectionStyleRef.current)
+
         if (
           !marquee.moved &&
           Math.hypot(
@@ -631,35 +646,102 @@ export function InfiniteCanvas({
         marquee.currentScreen = currentScreen
         if (!marquee.moved) return
 
-        const screenBox = normalizeRect(marquee.startScreen, currentScreen)
-        const cam = cameraRef.current
-        const worldStart = screenToWorld({ x: screenBox.x, y: screenBox.y }, cam)
-        const worldEnd = screenToWorld(
-          { x: screenBox.x + screenBox.width, y: screenBox.y + screenBox.height },
-          cam,
-        )
-        const worldBox = normalizeRect(worldStart, worldEnd)
-        const hits = findIntersectingScreens(worldBox, screensRef.current, layoutRef.current)
-        const nextIds = marquee.additive
-          ? Array.from(new Set([...marquee.baseSelection, ...hits]))
-          : hits
+        const computeMarqueePayload = (cam: CameraState, vpWidth: number, vpHeight: number) => {
+          const rawStart = worldToScreen(marquee.startWorld, cam)
+          const clampedStart = {
+            x: Math.max(0, Math.min(vpWidth, rawStart.x)),
+            y: Math.max(0, Math.min(vpHeight, rawStart.y)),
+          }
+          const clampedEnd = {
+            x: Math.max(0, Math.min(vpWidth, marquee.currentScreen.x)),
+            y: Math.max(0, Math.min(vpHeight, marquee.currentScreen.y)),
+          }
+          const screenBox = normalizeRect(clampedStart, clampedEnd)
+          const worldEnd = screenToWorld(marquee.currentScreen, cam)
+          const worldBox = normalizeRect(marquee.startWorld, worldEnd)
+          const hits = findIntersectingScreens(worldBox, screensRef.current, layoutRef.current)
+          const nextIds = marquee.effectiveAdditive
+            ? Array.from(new Set([...marquee.baseSelection, ...hits]))
+            : hits
+          return { rect: screenBox, ids: nextIds }
+        }
 
-        pendingMarqueeRef.current = { rect: screenBox, ids: nextIds }
+        const applyMarqueePayload = (payload: { rect: Rect; ids: string[] }) => {
+          setMarqueeRect(payload.rect)
+          const prevIds = selectedIdsRef.current
+          const changed =
+            prevIds.length !== payload.ids.length ||
+            payload.ids.some((id, idx) => prevIds[idx] !== id)
+          if (changed) {
+            onSelectedIdsChange(payload.ids)
+          }
+        }
+
+        pendingMarqueeRef.current = computeMarqueePayload(cameraRef.current, rect.width, rect.height)
         if (!marqueeRafRef.current) {
           marqueeRafRef.current = requestAnimationFrame(() => {
             marqueeRafRef.current = 0
             const payload = pendingMarqueeRef.current
             pendingMarqueeRef.current = null
-            if (!payload) return
-            setMarqueeRect(payload.rect)
-            const prevIds = selectedIdsRef.current
-            const changed =
-              prevIds.length !== payload.ids.length ||
-              payload.ids.some((id, idx) => prevIds[idx] !== id)
-            if (changed) {
-              onSelectedIdsChange(payload.ids)
-            }
+            if (payload) applyMarqueePayload(payload)
           })
+        }
+
+        // Auto-pan canvas smoothly when dragging marquee near/past viewport edges
+        const EDGE_ZONE = 56
+        const MAX_SPEED_PX_PER_SEC = 980
+        const getEdgeDelta = (cur: Point, vpW: number, vpH: number, dtSec: number) => {
+          let vx = 0
+          let vy = 0
+          if (cur.x < EDGE_ZONE) {
+            const strength = Math.min(1.35, (EDGE_ZONE - cur.x) / EDGE_ZONE)
+            vx = MAX_SPEED_PX_PER_SEC * strength * dtSec
+          } else if (cur.x > vpW - EDGE_ZONE) {
+            const strength = Math.min(1.35, (cur.x - (vpW - EDGE_ZONE)) / EDGE_ZONE)
+            vx = -MAX_SPEED_PX_PER_SEC * strength * dtSec
+          }
+          if (cur.y < EDGE_ZONE) {
+            const strength = Math.min(1.35, (EDGE_ZONE - cur.y) / EDGE_ZONE)
+            vy = MAX_SPEED_PX_PER_SEC * strength * dtSec
+          } else if (cur.y > vpH - EDGE_ZONE) {
+            const strength = Math.min(1.35, (cur.y - (vpH - EDGE_ZONE)) / EDGE_ZONE)
+            vy = -MAX_SPEED_PX_PER_SEC * strength * dtSec
+          }
+          return { vx, vy }
+        }
+
+        const initialCheck = getEdgeDelta(marquee.currentScreen, rect.width, rect.height, 0.016)
+        if ((initialCheck.vx !== 0 || initialCheck.vy !== 0) && !marqueeEdgeRafRef.current) {
+          marqueeEdgeLastTsRef.current = performance.now()
+          const stepEdgeScroll = (now: number) => {
+            const active = marqueeSessionRef.current
+            const vp = viewportRef.current
+            if (!active || !active.moved || !vp) {
+              marqueeEdgeRafRef.current = 0
+              return
+            }
+            const dtSec = Math.min(0.05, Math.max(0.004, (now - marqueeEdgeLastTsRef.current) / 1000))
+            marqueeEdgeLastTsRef.current = now
+            const vpRect = vp.getBoundingClientRect()
+            const { vx, vy } = getEdgeDelta(active.currentScreen, vpRect.width, vpRect.height, dtSec)
+            if (vx === 0 && vy === 0) {
+              marqueeEdgeRafRef.current = 0
+              return
+            }
+            const prevCam = cameraRef.current
+            const nextCam: CameraState = {
+              ...prevCam,
+              x: prevCam.x + vx,
+              y: prevCam.y + vy,
+            }
+            cameraRef.current = nextCam
+            setCamera(nextCam)
+            const payload = computeMarqueePayload(nextCam, vpRect.width, vpRect.height)
+            pendingMarqueeRef.current = null
+            applyMarqueePayload(payload)
+            marqueeEdgeRafRef.current = requestAnimationFrame(stepEdgeScroll)
+          }
+          marqueeEdgeRafRef.current = requestAnimationFrame(stepEdgeScroll)
         }
       }
     }
@@ -710,9 +792,21 @@ export function InfiniteCanvas({
           cancelAnimationFrame(marqueeRafRef.current)
           marqueeRafRef.current = 0
         }
+        if (marqueeEdgeRafRef.current) {
+          cancelAnimationFrame(marqueeEdgeRafRef.current)
+          marqueeEdgeRafRef.current = 0
+        }
         const pendingMarquee = pendingMarqueeRef.current
         pendingMarqueeRef.current = null
-        if (pendingMarquee) {
+        const finalAdditive =
+          marquee.effectiveAdditive || isMultiSelectModifier(event, selectionStyleRef.current)
+        if (marquee.moved && finalAdditive && !marquee.effectiveAdditive) {
+          const worldEnd = screenToWorld(marquee.currentScreen, cameraRef.current)
+          const worldBox = normalizeRect(marquee.startWorld, worldEnd)
+          const hits = findIntersectingScreens(worldBox, screensRef.current, layoutRef.current)
+          const merged = Array.from(new Set([...marquee.baseSelection, ...hits]))
+          onSelectedIdsChange(merged)
+        } else if (pendingMarquee) {
           const prevIds = selectedIdsRef.current
           const changed =
             prevIds.length !== pendingMarquee.ids.length ||
@@ -722,7 +816,7 @@ export function InfiniteCanvas({
           }
         }
         setMarqueeRect(null)
-        if (!marquee.moved && !marquee.additive) {
+        if (!marquee.moved && !finalAdditive) {
           onClearLayerSelection()
           if (selectedIdsRef.current.length > 0) {
             onSelectedIdsChange([])
@@ -731,11 +825,25 @@ export function InfiniteCanvas({
       }
     }
 
+    const handleBlur = () => {
+      if (marqueeEdgeRafRef.current) {
+        cancelAnimationFrame(marqueeEdgeRafRef.current)
+        marqueeEdgeRafRef.current = 0
+      }
+      if (marqueeSessionRef.current) {
+        marqueeSessionRef.current = null
+        pendingMarqueeRef.current = null
+        setMarqueeRect(null)
+      }
+    }
+
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
+    window.addEventListener('blur', handleBlur)
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      window.removeEventListener('blur', handleBlur)
     }
   }, [onClearLayerSelection, onLayoutChange, onSelectedIdsChange, scheduleCameraUpdate])
 
@@ -772,10 +880,13 @@ export function InfiniteCanvas({
           x: event.clientX - rect.left,
           y: event.clientY - rect.top,
         }
+        const isAdd = isMultiSelectModifier(event, selectionStyle)
         marqueeSessionRef.current = {
           startScreen,
+          startWorld: screenToWorld(startScreen, cameraRef.current),
           currentScreen: startScreen,
-          additive: isMultiSelectModifier(event, selectionStyle),
+          additive: isAdd,
+          effectiveAdditive: isAdd,
           baseSelection: selectedIdsRef.current,
           moved: false,
         }
@@ -1030,7 +1141,7 @@ export function InfiniteCanvas({
       ) : (
         <>
           <div
-            className={`canvas-world ${isPanning || isDraggingArtboard ? 'is-interacting' : ''}`}
+            className={`canvas-world ${isPanning || isDraggingArtboard || marqueeRect ? 'is-interacting' : ''}`}
             style={{
               transform: `translate(${camera.x.toFixed(2)}px, ${camera.y.toFixed(2)}px) scale(${camera.zoom})`,
             }}
