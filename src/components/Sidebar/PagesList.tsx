@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useI18n } from '../../i18n'
 import type { PageInfo, ProjectMode } from '../../shared/types'
-import { CheckIcon, CloseIcon, FilePageIcon, TrashIcon } from '../Icons'
+import { CheckIcon, CloseIcon, FilePageIcon, PencilEditIcon, TrashIcon } from '../Icons'
 
 interface PagesListProps {
   pages: PageInfo[]
@@ -150,6 +150,16 @@ export function PagesList({
                   className="uf-page-row-actions"
                   onClick={(event) => event.stopPropagation()}
                 >
+                  <button
+                    type="button"
+                    className="uf-icon-btn is-sm"
+                    title={t('sidebar.renamePage')}
+                    aria-label={t('sidebar.renamePage')}
+                    disabled={isMutating}
+                    onClick={() => startRename(page)}
+                  >
+                    <PencilEditIcon size={12} />
+                  </button>
                   {pages.length > 1 && (
                     <button
                       type="button"

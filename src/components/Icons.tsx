@@ -1,4 +1,5 @@
 import type { SVGProps } from 'react'
+import { SquarePen } from 'lucide-react'
 
 export interface IconProps extends SVGProps<SVGSVGElement> {
   size?: number
@@ -974,25 +975,9 @@ export function PinIcon({
   )
 }
 
-/** Pencil edit (Edit project card settings) */
-export function PencilEditIcon({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.45"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      {...rest}
-    >
-      <path d="M11.3 2.3a1.5 1.5 0 0 1 2.1 2.1L5.8 12l-3.1.8.8-3.1 7.8-7.4Z" />
-      <line x1="9.6" y1="4" x2="11.7" y2="6.1" />
-    </svg>
-  )
+/** Square-pen edit icon (Edit project, rename page, edit folders, edit on canvas) */
+export function PencilEditIcon({ size = 13, strokeWidth = 1.9, ...rest }: IconProps) {
+  return <SquarePen size={size} strokeWidth={strokeWidth} aria-hidden="true" {...rest} />
 }
 
 /** Seamless split slider handle (version-history.html — 32x56px, zero shadow) */

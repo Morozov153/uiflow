@@ -218,7 +218,7 @@ export function WelcomeScreen({
                           onEditRecent(proj.path)
                         }}
                       >
-                        <PencilEditIcon size={12} />
+                        <PencilEditIcon size={13} />
                       </button>
                       <button
                         type="button"

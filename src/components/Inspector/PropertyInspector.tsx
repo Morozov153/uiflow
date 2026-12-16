@@ -13,6 +13,7 @@ import {
   CollapseUpIcon,
   ComponentDiamondIcon,
   EyeIcon,
+  PencilEditIcon,
   EyeOffIcon,
   TrashIcon,
 } from '../Icons'
@@ -223,10 +224,14 @@ export function PropertyInspector({
                     fontSize: 11,
                     color: 'var(--color-text-secondary)',
                     padding: 0,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
                   }}
                   onClick={onStartInlineEdit}
                 >
-                  {t('inspector.editOnCanvas')}
+                  <PencilEditIcon size={12} />
+                  <span>{t('inspector.editOnCanvas')}</span>
                 </button>
               </div>
               <textarea

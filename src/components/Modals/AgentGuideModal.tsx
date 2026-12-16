@@ -18,6 +18,7 @@ import {
   CloseIcon,
   CopyIcon,
   GlobeIcon,
+  PencilEditIcon,
   RestoreArrowIcon,
   SearchIcon,
 } from '../Icons'
@@ -414,7 +415,8 @@ export function AgentGuideModal({
 
         <footer className="uf-modal-footer">
           <button type="button" className="uf-btn-secondary" onClick={onEditFolders}>
-            {t('aiSetup.editFolders')}
+            <PencilEditIcon size={13} />
+            <span>{t('aiSetup.editFolders')}</span>
           </button>
           <div className="uf-modal-footer-actions">
             <button type="button" className="uf-btn-secondary" onClick={onClose}>
