@@ -6,6 +6,7 @@ import type {
   CssTokenSwatch,
   EditorHistoryStatus,
   ElementPatchPayload,
+  ExportBatchOptions,
   ExportProgressEvent,
   ExportResult,
   ExportScale,
@@ -101,6 +102,8 @@ const api: UiflowApi = {
   }): Promise<{ bytes: number }> => ipcRenderer.invoke('export:copyPng', options),
   exportSingle: (options: ExportSingleOptions): Promise<ExportResult> =>
     ipcRenderer.invoke('export:single', options),
+  exportBatch: (options: ExportBatchOptions): Promise<ExportResult> =>
+    ipcRenderer.invoke('export:batch', options),
   exportZip: (options: ExportZipOptions): Promise<ExportResult> =>
     ipcRenderer.invoke('export:zip', options),
   cancelExport: (): Promise<void> => ipcRenderer.invoke('export:cancel'),

@@ -26,6 +26,7 @@ import type {
   ScreenInfo,
   SelectedLayerRef,
   SelectionStyle,
+  SingleExportFormat,
 } from '../../shared/types'
 import { SelectionBar } from '../TopBar/SelectionBar'
 import { ArtboardFrame, ArtboardScreenHeader } from './ArtboardFrame'
@@ -64,7 +65,7 @@ interface InfiniteCanvasProps {
   onDeleteScreens: (screenIds: string[]) => void
   onCopyPng?: () => void
   onExportReadyMockup?: () => void
-  onExportFormat?: (format: 'png' | 'jpg' | 'svg') => void
+  onExportFormat?: (format: SingleExportFormat) => void
   onOpenZipModal?: () => void
   onOpenPreview?: (screenId: string) => void
   onOpenHistory?: (screenId: string) => void

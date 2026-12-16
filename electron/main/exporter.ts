@@ -12,6 +12,7 @@ import type {
   SingleExportFormat,
 } from '../../src/shared/types'
 import { resolveHtmlIncludes } from './include-resolver'
+import { buildPdfFromJpegPages, type PdfJpegPageInput } from './pdf-builder'
 import {
   buildHandoffMarkdown,
   buildStandaloneHtml,
@@ -716,7 +717,7 @@ export class ScreenExporter {
     win: BrowserWindow,
     screen: ScreenInfo,
     options: {
-      format: SingleExportFormat
+      format: 'png' | 'jpg' | 'svg'
       scale: ExportScale
       clip?: LayerRect | null
       matFontB64?: string
@@ -824,10 +825,49 @@ export class ScreenExporter {
     },
   ): Promise<Buffer> {
     if (options.signal?.aborted) throw new ExportCanceledError()
-    const scale = options.format === 'svg' ? 1 : options.scale
+
+    if (options.format === 'html') {
+      options.onProgress?.({
+        kind: options.progressKind ?? 'single',
+        phase: 'rendering',
+        current: 0,
+        total: 1,
+        screenTitle: screen.title,
+        cached: false,
+      })
+      const standalone = await buildStandaloneHtml(rootPath, screen.relativePath, undefined, {
+        inlineAssets: true,
+      })
+      if (options.signal?.aborted) throw new ExportCanceledError()
+      options.onProgress?.({
+        kind: options.progressKind ?? 'single',
+        phase: 'rendering',
+        current: 1,
+        total: 1,
+        screenTitle: screen.title,
+        cached: false,
+      })
+      return standalone.html
+    }
+
+    if (options.format === 'pdf') {
+      const jpeg = await this.renderSingle(rootPath, screen, {
+        ...options,
+        format: 'jpg',
+      })
+      if (options.signal?.aborted) throw new ExportCanceledError()
+      const cssWidth =
+        options.clip && options.clip.width > 0 ? options.clip.width : screen.width
+      const cssHeight =
+        options.clip && options.clip.height > 0 ? options.clip.height : screen.height
+      return buildPdfFromJpegPages([{ jpeg, cssWidth, cssHeight }])
+    }
+
+    const renderFormat: 'png' | 'jpg' | 'svg' = options.format
+    const scale = renderFormat === 'svg' ? 1 : options.scale
     const assetsSig = await this.computeAssetsSignature(rootPath)
     const cacheKey = await this.computeRenderCacheKey(rootPath, screen, assetsSig, {
-      format: options.format,
+      format: renderFormat,
       scale,
       clip: options.clip,
     })
@@ -857,11 +897,17 @@ export class ScreenExporter {
     })
 
     const matFontB64 =
-      options.format === 'svg' ? await this.readOptionalMaterialFontBase64(rootPath) : ''
+      renderFormat === 'svg' ? await this.readOptionalMaterialFontBase64(rootPath) : ''
     const buf = await this.withWarmOffscreenWindow(
       Math.round(screen.width * scale),
       Math.round(screen.height * scale),
-      (win) => this.captureInWindow(win, screen, { ...options, matFontB64 }),
+      (win) =>
+        this.captureInWindow(win, screen, {
+          format: renderFormat,
+          scale,
+          clip: options.clip,
+          matFontB64,
+        }),
     )
     if (options.signal?.aborted) throw new ExportCanceledError()
     if (cacheKey) {
@@ -876,6 +922,228 @@ export class ScreenExporter {
       cached: false,
     })
     return buf
+  }
+
+  private async renderManyScreens(params: {
+    rootPath: string
+    screens: ScreenInfo[]
+    format: 'png' | 'jpg' | 'svg'
+    scale: ExportScale
+    signal?: AbortSignal
+    onProgress?: (progress: ExportProgressEvent) => void
+  }): Promise<Map<string, Buffer>> {
+    const { rootPath, screens, format, scale, signal, onProgress } = params
+    const total = screens.length
+    const effectiveScale: ExportScale = format === 'svg' ? 1 : scale
+    const resolvedRoot = path.resolve(rootPath)
+    const realRootPath = await fs.realpath(resolvedRoot).catch(() => resolvedRoot)
+    const htmlCache: StandaloneHtmlCache = { files: new Map(), realRootPath }
+
+    const [matFontB64, assetsSig] = await Promise.all([
+      format === 'svg' ? this.readOptionalMaterialFontBase64(rootPath) : Promise.resolve(''),
+      this.computeAssetsSignature(rootPath),
+    ])
+
+    const resultMap = new Map<string, Buffer>()
+    const pending: Array<{ screen: ScreenInfo; cacheKey: string | null }> = []
+    let completedCount = 0
+
+    for (const screen of screens) {
+      if (signal?.aborted) throw new ExportCanceledError()
+      const cacheKey = await this.computeRenderCacheKey(
+        rootPath,
+        screen,
+        assetsSig,
+        { format, scale: effectiveScale },
+        htmlCache,
+      )
+      const hit = cacheKey ? this.getCachedBuffer(cacheKey) : null
+      if (hit) {
+        resultMap.set(screen.id, hit)
+        completedCount += 1
+        onProgress?.({
+          kind: 'batch',
+          phase: 'rendering',
+          current: completedCount,
+          total,
+          screenTitle: screen.title,
+          cached: true,
+        })
+      } else {
+        pending.push({ screen, cacheKey })
+      }
+    }
+
+    if (pending.length > 0) {
+      let nextIndex = 0
+      const runWorker = async (win: BrowserWindow): Promise<void> => {
+        while (nextIndex < pending.length) {
+          if (signal?.aborted) throw new ExportCanceledError()
+          const task = pending[nextIndex]
+          nextIndex += 1
+          onProgress?.({
+            kind: 'batch',
+            phase: 'rendering',
+            current: completedCount,
+            total,
+            screenTitle: task.screen.title,
+            cached: false,
+          })
+          const buf = await this.captureInWindow(win, task.screen, {
+            format,
+            scale: effectiveScale,
+            matFontB64,
+          })
+          if (signal?.aborted) throw new ExportCanceledError()
+          if (task.cacheKey) this.putCachedBuffer(task.cacheKey, buf)
+          resultMap.set(task.screen.id, buf)
+          completedCount += 1
+          onProgress?.({
+            kind: 'batch',
+            phase: 'rendering',
+            current: completedCount,
+            total,
+            screenTitle: task.screen.title,
+            cached: false,
+          })
+        }
+      }
+
+      const useTwoWorkers = pending.length >= 3 && effectiveScale < 3
+      const firstScreen = pending[0].screen
+      if (useTwoWorkers) {
+        const secondScreen = pending[1].screen
+        await this.withWarmOffscreenWindow(firstScreen.width, firstScreen.height, async (win1) => {
+          await this.withTemporaryOffscreenWindow(
+            secondScreen.width,
+            secondScreen.height,
+            async (win2) => {
+              await Promise.all([runWorker(win1), runWorker(win2)])
+            },
+          )
+        })
+      } else {
+        await this.withWarmOffscreenWindow(firstScreen.width, firstScreen.height, (win) =>
+          runWorker(win),
+        )
+      }
+    }
+
+    return resultMap
+  }
+
+  async buildMultiPagePdf(params: {
+    rootPath: string
+    screens: ScreenInfo[]
+    scale: ExportScale
+    signal?: AbortSignal
+    onProgress?: (progress: ExportProgressEvent) => void
+  }): Promise<Buffer> {
+    const { rootPath, screens, scale, signal, onProgress } = params
+    const rendered = await this.renderManyScreens({
+      rootPath,
+      screens,
+      format: 'jpg',
+      scale,
+      signal,
+      onProgress,
+    })
+    if (signal?.aborted) throw new ExportCanceledError()
+    onProgress?.({
+      kind: 'batch',
+      phase: 'packaging',
+      current: screens.length,
+      total: screens.length,
+    })
+    const pages: PdfJpegPageInput[] = []
+    for (const screen of screens) {
+      const jpeg = rendered.get(screen.id)
+      if (!jpeg) continue
+      pages.push({
+        jpeg,
+        cssWidth: screen.width,
+        cssHeight: screen.height,
+      })
+    }
+    await yieldEventLoop()
+    if (signal?.aborted) throw new ExportCanceledError()
+    return buildPdfFromJpegPages(pages)
+  }
+
+  async renderBatchFiles(params: {
+    rootPath: string
+    screens: ScreenInfo[]
+    format: 'png' | 'jpg' | 'svg' | 'html'
+    scale: ExportScale
+    signal?: AbortSignal
+    onProgress?: (progress: ExportProgressEvent) => void
+  }): Promise<Array<{ fileName: string; data: Buffer }>> {
+    const { rootPath, screens, format, scale, signal, onProgress } = params
+    const total = screens.length
+    const usedSlugs = new Set<string>()
+    const getUniqueSlug = (screen: ScreenInfo) => {
+      const base = makeSafeScreenFileSlug(screen)
+      let slug = base
+      let i = 2
+      while (usedSlugs.has(slug.toLowerCase())) {
+        slug = `${base}-${i}`
+        i += 1
+      }
+      usedSlugs.add(slug.toLowerCase())
+      return slug
+    }
+
+    if (format === 'html') {
+      const resolvedRoot = path.resolve(rootPath)
+      const realRootPath = await fs.realpath(resolvedRoot).catch(() => resolvedRoot)
+      const htmlCache: StandaloneHtmlCache = { files: new Map(), realRootPath }
+      const files: Array<{ fileName: string; data: Buffer }> = []
+      for (let i = 0; i < screens.length; i += 1) {
+        if (signal?.aborted) throw new ExportCanceledError()
+        const screen = screens[i]
+        const slug = getUniqueSlug(screen)
+        const standalone = await buildStandaloneHtml(rootPath, screen.relativePath, htmlCache, {
+          inlineAssets: true,
+        })
+        files.push({ fileName: `${slug}.html`, data: standalone.html })
+        onProgress?.({
+          kind: 'batch',
+          phase: 'rendering',
+          current: i + 1,
+          total,
+          screenTitle: screen.title,
+          cached: false,
+        })
+      }
+      return files
+    }
+
+    const rendered = await this.renderManyScreens({
+      rootPath,
+      screens,
+      format,
+      scale,
+      signal,
+      onProgress,
+    })
+    if (signal?.aborted) throw new ExportCanceledError()
+    onProgress?.({
+      kind: 'batch',
+      phase: 'packaging',
+      current: total,
+      total,
+    })
+
+    const files: Array<{ fileName: string; data: Buffer }> = []
+    for (const screen of screens) {
+      const data = rendered.get(screen.id)
+      if (!data) continue
+      const slug = getUniqueSlug(screen)
+      const fileName =
+        format === 'svg' ? `${slug}.svg` : `${slug}@${scale}x.${format}`
+      files.push({ fileName, data })
+    }
+    return files
   }
 
   async copyPngToClipboard(

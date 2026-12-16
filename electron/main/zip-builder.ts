@@ -130,10 +130,42 @@ function isInsideDir(baseDir: string, candidate: string): boolean {
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
+const INLINE_ASSET_MAX_BYTES = 8 * 1024 * 1024
+
+function guessAssetMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase()
+  switch (ext) {
+    case '.png':
+      return 'image/png'
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg'
+    case '.webp':
+      return 'image/webp'
+    case '.gif':
+      return 'image/gif'
+    case '.svg':
+      return 'image/svg+xml'
+    case '.ico':
+      return 'image/x-icon'
+    case '.woff2':
+      return 'font/woff2'
+    case '.woff':
+      return 'font/woff'
+    case '.ttf':
+      return 'font/ttf'
+    case '.otf':
+      return 'font/otf'
+    default:
+      return 'application/octet-stream'
+  }
+}
+
 export async function buildStandaloneHtml(
   rootPath: string,
   screenRelativePath: string,
   cache?: StandaloneHtmlCache,
+  options?: { inlineAssets?: boolean },
 ): Promise<StandaloneHtmlResult> {
   const resolvedRoot = path.resolve(rootPath)
   const assetsRoot = path.join(resolvedRoot, 'assets')
@@ -214,6 +246,30 @@ export async function buildStandaloneHtml(
       return `./assets/${cleaned}`
     },
   )
+
+  if (options?.inlineAssets && assetFiles.size > 0) {
+    const dataUrlByRel = new Map<string, string>()
+    await Promise.all(
+      [...assetFiles].map(async (assetRel) => {
+        const fullAssetPath = path.resolve(assetsRoot, assetRel)
+        if (!isInsideDir(assetsRoot, fullAssetPath)) return
+        try {
+          const stat = await fs.stat(fullAssetPath)
+          if (!stat.isFile() || stat.size > INLINE_ASSET_MAX_BYTES) return
+          const buf = await fs.readFile(fullAssetPath)
+          const mime = guessAssetMimeType(fullAssetPath)
+          dataUrlByRel.set(assetRel, `data:${mime};base64,${buf.toString('base64')}`)
+        } catch {
+          // keep relative URL if missing
+        }
+      }),
+    )
+    if (dataUrlByRel.size > 0) {
+      html = html.replace(/\.\/assets\/([a-zA-Z0-9._/-]+)/g, (orig, assetRel: string) => {
+        return dataUrlByRel.get(assetRel) ?? orig
+      })
+    }
+  }
 
   return {
     html: Buffer.from(html, 'utf8'),

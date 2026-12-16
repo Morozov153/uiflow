@@ -8,6 +8,7 @@ import type {
   CssTokenSwatch,
   EditorHistoryStatus,
   ElementPatchPayload,
+  ExportBatchOptions,
   ExportProgressEvent,
   ExportResult,
   ExportScale,
@@ -867,12 +868,21 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
       const defaultName =
         options.format === 'svg'
           ? `${baseSlug}${layerPart}.svg`
-          : `${baseSlug}${layerPart}@${scale}x.${options.format}`
+          : options.format === 'html'
+            ? `${baseSlug}.html`
+            : options.format === 'pdf'
+              ? `${baseSlug}${layerPart}.pdf`
+              : `${baseSlug}${layerPart}@${scale}x.${options.format}`
 
-      const filterMap = {
+      const filterMap: Record<
+        ExportSingleOptions['format'],
+        { name: string; extensions: string[] }
+      > = {
         png: { name: 'PNG Image', extensions: ['png'] },
         jpg: { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+        pdf: { name: 'PDF Document', extensions: ['pdf'] },
         svg: { name: 'SVG Vector', extensions: ['svg'] },
+        html: { name: 'HTML Page', extensions: ['html', 'htm'] },
       }
 
       const win = getMainWindow()
@@ -909,7 +919,7 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
           total: 1,
           screenTitle: screen.title,
         })
-        return { filePath: saveResult.filePath, bytes: buffer.byteLength }
+        return { filePath: saveResult.filePath, bytes: buffer.byteLength, count: 1 }
       } catch (err) {
         if (err instanceof ExportCanceledError) {
           sendExportProgress(getMainWindow, {
@@ -925,6 +935,171 @@ export function registerIpcHandlers(runtime: IpcRuntime): void {
           phase: 'done',
           current: 0,
           total: 1,
+        })
+        throw err
+      } finally {
+        if (activeExportController === controller) {
+          activeExportController = null
+        }
+      }
+    },
+  )
+
+  handle(
+    'export:batch',
+    async (_event, options: ExportBatchOptions): Promise<ExportResult> => {
+      const project = projectManager.getActiveProject()
+      if (!project) throw new Error('No active project')
+      const screenById = new Map(project.screens.map((s) => [s.id, s]))
+      const targetScreens = options.screenIds
+        .map((id) => screenById.get(id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s))
+      if (targetScreens.length === 0) {
+        throw new Error('No screens selected for export')
+      }
+
+      const settings = await settingsStore.getSettings()
+      const scale = options.scale ?? settings.defaultExportScale
+      const win = getMainWindow()
+
+      if (options.format === 'pdf') {
+        const safeProj =
+          project.name.replace(/[^a-zA-Z0-9а-яА-ЯёЁ._-]+/g, '-').toLowerCase() || 'uiflow'
+        const defaultName =
+          targetScreens.length === 1
+            ? `${makeSafeScreenFileSlug(targetScreens[0])}.pdf`
+            : `${safeProj}-${targetScreens.length}screens.pdf`
+        const saveOptions: Electron.SaveDialogOptions = {
+          defaultPath: defaultName,
+          filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+        }
+        const saveResult = win
+          ? await dialog.showSaveDialog(win, saveOptions)
+          : await dialog.showSaveDialog(saveOptions)
+        if (saveResult.canceled || !saveResult.filePath) {
+          return { canceled: true }
+        }
+
+        const controller = new AbortController()
+        activeExportController = controller
+        sendExportProgress(getMainWindow, {
+          kind: 'batch',
+          phase: 'rendering',
+          current: 0,
+          total: targetScreens.length,
+          screenTitle: targetScreens[0]?.title,
+        })
+        try {
+          const pdfBuffer = await exporter.buildMultiPagePdf({
+            rootPath: project.rootPath,
+            screens: targetScreens,
+            scale,
+            signal: controller.signal,
+            onProgress: (progress) => sendExportProgress(getMainWindow, progress),
+          })
+          if (controller.signal.aborted) {
+            throw new ExportCanceledError()
+          }
+          await fs.writeFile(saveResult.filePath, pdfBuffer)
+          sendExportProgress(getMainWindow, {
+            kind: 'batch',
+            phase: 'done',
+            current: targetScreens.length,
+            total: targetScreens.length,
+          })
+          return {
+            filePath: saveResult.filePath,
+            bytes: pdfBuffer.byteLength,
+            count: targetScreens.length,
+          }
+        } catch (err) {
+          if (err instanceof ExportCanceledError) {
+            sendExportProgress(getMainWindow, {
+              kind: 'batch',
+              phase: 'canceled',
+              current: 0,
+              total: targetScreens.length,
+            })
+            return { canceled: true }
+          }
+          sendExportProgress(getMainWindow, {
+            kind: 'batch',
+            phase: 'done',
+            current: 0,
+            total: targetScreens.length,
+          })
+          throw err
+        } finally {
+          if (activeExportController === controller) {
+            activeExportController = null
+          }
+        }
+      }
+
+      // PNG / JPEG / SVG / HTML batch -> pick destination folder and save individual files
+      const openOptions: Electron.OpenDialogOptions = {
+        properties: ['openDirectory', 'createDirectory'],
+      }
+      const openResult = win
+        ? await dialog.showOpenDialog(win, openOptions)
+        : await dialog.showOpenDialog(openOptions)
+      if (openResult.canceled || openResult.filePaths.length === 0) {
+        return { canceled: true }
+      }
+      const targetDir = openResult.filePaths[0]
+
+      const controller = new AbortController()
+      activeExportController = controller
+      sendExportProgress(getMainWindow, {
+        kind: 'batch',
+        phase: 'rendering',
+        current: 0,
+        total: targetScreens.length,
+        screenTitle: targetScreens[0]?.title,
+      })
+      try {
+        const files = await exporter.renderBatchFiles({
+          rootPath: project.rootPath,
+          screens: targetScreens,
+          format: options.format,
+          scale,
+          signal: controller.signal,
+          onProgress: (progress) => sendExportProgress(getMainWindow, progress),
+        })
+        if (controller.signal.aborted) {
+          throw new ExportCanceledError()
+        }
+        let totalBytes = 0
+        for (const file of files) {
+          if (controller.signal.aborted) {
+            throw new ExportCanceledError()
+          }
+          const destPath = path.join(targetDir, file.fileName)
+          await fs.writeFile(destPath, file.data)
+          totalBytes += file.data.byteLength
+        }
+        sendExportProgress(getMainWindow, {
+          kind: 'batch',
+          phase: 'done',
+          current: targetScreens.length,
+          total: targetScreens.length,
+        })
+        return { filePath: targetDir, bytes: totalBytes, count: files.length }
+      } catch (err) {
+        if (err instanceof ExportCanceledError) {
+          sendExportProgress(getMainWindow, {
+            kind: 'batch',
+            phase: 'canceled',
+            current: 0,
+            total: targetScreens.length,
+          })
+          return { canceled: true }
+        }
+        sendExportProgress(getMainWindow, {
+          kind: 'batch',
+          phase: 'done',
+          current: 0,
+          total: targetScreens.length,
         })
         throw err
       } finally {

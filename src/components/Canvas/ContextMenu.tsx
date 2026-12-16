@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useI18n } from '../../i18n'
+import type { SingleExportFormat } from '../../shared/types'
 import {
   CopyIcon,
   CubePackageIcon,
@@ -23,7 +24,7 @@ interface ContextMenuProps {
   selectedCount: number
   onClose: () => void
   onCopyPng?: () => void
-  onExportFormat?: (format: 'png' | 'jpg' | 'svg') => void
+  onExportFormat?: (format: SingleExportFormat) => void
   onOpenZipModal?: () => void
   onOpenPreview?: (screenId: string) => void
   onOpenHistory?: (screenId: string) => void

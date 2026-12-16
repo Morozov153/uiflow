@@ -137,7 +137,7 @@ export interface SelectedLayerRef {
   visible: boolean
 }
 
-export type SingleExportFormat = 'png' | 'jpg' | 'svg'
+export type SingleExportFormat = 'png' | 'jpg' | 'pdf' | 'svg' | 'html'
 
 export interface ExportSingleOptions {
   screenId: string
@@ -145,6 +145,12 @@ export interface ExportSingleOptions {
   scale?: ExportScale
   clip?: LayerRect | null
   layerLabel?: string
+}
+
+export interface ExportBatchOptions {
+  screenIds: string[]
+  format: SingleExportFormat
+  scale?: ExportScale
 }
 
 export interface ExportZipOptions {
@@ -160,6 +166,7 @@ export interface ExportResult {
   canceled?: boolean
   filePath?: string
   bytes?: number
+  count?: number
 }
 
 export interface ProjectDocsSnapshot {
@@ -309,7 +316,7 @@ export interface ProjectState {
 export type ExportProgressPhase = 'rendering' | 'packaging' | 'done' | 'canceled'
 
 export interface ExportProgressEvent {
-  kind: 'zip' | 'single' | 'copy'
+  kind: 'zip' | 'single' | 'copy' | 'batch'
   phase: ExportProgressPhase
   current: number
   total: number
@@ -377,6 +384,7 @@ export interface UiflowApi {
     clip?: LayerRect | null
   }) => Promise<{ bytes: number }>
   exportSingle: (options: ExportSingleOptions) => Promise<ExportResult>
+  exportBatch: (options: ExportBatchOptions) => Promise<ExportResult>
   exportZip: (options: ExportZipOptions) => Promise<ExportResult>
   cancelExport: () => Promise<void>
   onExportProgress: (listener: (progress: ExportProgressEvent) => void) => () => void

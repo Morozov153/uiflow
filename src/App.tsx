@@ -985,6 +985,34 @@ function AppShell() {
     async (format: SingleExportFormat) => {
       const api = window.uiflow
       if (!api || isExporting) return
+      const formatLabel = format === 'jpg' ? 'JPEG' : format.toUpperCase()
+
+      // Multiple screens selected -> batch export (folder for PNG/JPEG/SVG/HTML, multi-page file for PDF)
+      if (!selectedLayer && selectedIds.length > 1) {
+        setIsExporting(true)
+        try {
+          const result = await api.exportBatch({
+            screenIds: selectedIds,
+            format,
+            scale: defaultExportScale,
+          })
+          if (!result.canceled && result.filePath) {
+            const count = result.count ?? selectedIds.length
+            if (format === 'pdf') {
+              showToast(t('toast.pdfBundleSaved', { count }))
+            } else {
+              showToast(t('toast.batchSaved', { format: formatLabel, count }))
+            }
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          showToast(t('toast.exportError', { message }), 'error')
+        } finally {
+          setIsExporting(false)
+        }
+        return
+      }
+
       const targetScreenId =
         selectedLayer?.screenId ?? (selectedIds.length === 1 ? selectedIds[0] : null)
       if (!targetScreenId) return
@@ -999,7 +1027,7 @@ function AppShell() {
           layerLabel: selectedLayer?.label,
         })
         if (!result.canceled && result.filePath) {
-          showToast(t('toast.fileSaved', { format: format.toUpperCase() }))
+          showToast(t('toast.fileSaved', { format: formatLabel }))
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
@@ -1766,7 +1794,9 @@ function AppShell() {
           <div className="uf-export-progress-head">
             <span className="uf-export-progress-title">
               {exportProgress.phase === 'packaging'
-                ? t('export.progressPackaging')
+                ? exportProgress.kind === 'batch'
+                  ? t('export.progressSavingFiles')
+                  : t('export.progressPackaging')
                 : exportProgress.kind === 'copy'
                   ? t('export.progressCopy')
                   : exportProgress.kind === 'single'
@@ -1777,7 +1807,8 @@ function AppShell() {
                       })}
             </span>
             <div className="uf-export-progress-actions">
-              {exportProgress.kind === 'zip' && exportProgress.total > 0 && (
+              {(exportProgress.kind === 'zip' || exportProgress.kind === 'batch') &&
+                exportProgress.total > 0 && (
                 <span className="uf-export-progress-pct">
                   {exportProgress.phase === 'packaging'
                     ? '100%'

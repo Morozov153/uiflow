@@ -2466,7 +2466,7 @@ html.is-window-resizing *::after {
   gap: 8px;
   z-index: 15;
   white-space: nowrap;
-  overflow: hidden;
+  overflow: visible;
   transition:
     top 220ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 220ms ease,
@@ -2554,6 +2554,88 @@ html.is-window-resizing *::after {
 .uf-sel-btn.is-primary:hover:not(:disabled) {
   background: var(--color-primary-hover);
   color: var(--color-primary-contrast);
+}
+
+.uf-sel-format-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.uf-sel-format-trigger.is-open {
+  background: var(--color-surface-elevated);
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.uf-sel-format-chevron {
+  opacity: 0.75;
+  transition: transform 140ms var(--ease-soft);
+}
+
+.uf-sel-format-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.uf-sel-format-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  min-width: 248px;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  background: var(--color-surface-elevated);
+  border: 1px solid var(--color-border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 40;
+  animation: ufDropdownIn 140ms var(--ease-soft) both;
+}
+
+.uf-sel-format-item {
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--color-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.uf-sel-format-item:hover {
+  background: var(--color-surface);
+}
+
+.uf-sel-format-ext {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-text);
+  min-width: 36px;
+}
+
+.uf-sel-format-desc {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.uf-sel-format-hint {
+  margin-top: 3px;
+  padding: 6px 8px 4px;
+  border-top: 1px solid var(--color-border);
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--color-text-muted);
+  white-space: normal;
 }
 
 /* Unscaled Screen-Space Artboard Headers Layer (Crisp at every zoom, zero overlap) */

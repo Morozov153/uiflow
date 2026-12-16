@@ -1,6 +1,7 @@
-import { memo } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
+import { ChevronDown, Download } from 'lucide-react'
 import { useI18n } from '../../i18n'
-import type { ScreenInfo, SelectedLayerRef } from '../../shared/types'
+import type { ScreenInfo, SelectedLayerRef, SingleExportFormat } from '../../shared/types'
 import {
   CubePackageIcon,
   Grid2x2Icon,
@@ -16,12 +17,20 @@ interface SelectionBarProps {
   selectedLayer: SelectedLayerRef | null
   isExporting?: boolean
   onExportReadyMockup?: () => void
-  onExportFormat?: (format: 'png' | 'jpg' | 'svg') => void
+  onExportFormat?: (format: SingleExportFormat) => void
   onOpenZipModal?: () => void
   onOpenPreview?: (screenId: string) => void
   onOpenHistory?: (screenId: string) => void
   onTidySelection: () => void
 }
+
+const FORMAT_OPTIONS: Array<{ format: SingleExportFormat; label: string }> = [
+  { format: 'png', label: 'PNG' },
+  { format: 'jpg', label: 'JPEG' },
+  { format: 'pdf', label: 'PDF' },
+  { format: 'svg', label: 'SVG' },
+  { format: 'html', label: 'HTML' },
+]
 
 export const SelectionBar = memo(function SelectionBar({
   selectedScreens,
@@ -29,16 +38,42 @@ export const SelectionBar = memo(function SelectionBar({
   isExporting = false,
   onExportReadyMockup,
   onExportFormat,
-  onOpenZipModal,
   onOpenPreview,
   onOpenHistory,
   onTidySelection,
 }: SelectionBarProps) {
   const { t } = useI18n()
+  const [formatMenuOpen, setFormatMenuOpen] = useState(false)
+  const formatMenuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!formatMenuOpen) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (formatMenuRef.current && !formatMenuRef.current.contains(event.target as Node)) {
+        setFormatMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setFormatMenuOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', handlePointerDown, true)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown, true)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [formatMenuOpen])
+
+  useEffect(() => {
+    if (isExporting) setFormatMenuOpen(false)
+  }, [isExporting])
 
   if (!selectedLayer && selectedScreens.length === 0) return null
 
   const singleScreen = selectedScreens.length === 1 ? selectedScreens[0] : null
+  const isMultiSelect = !selectedLayer && selectedScreens.length > 1
 
   const title = selectedLayer
     ? selectedLayer.label
@@ -52,8 +87,24 @@ export const SelectionBar = memo(function SelectionBar({
       ? `${singleScreen.width} × ${singleScreen.height}`
       : null
 
-  const canSingleExport = Boolean(selectedLayer || singleScreen)
   const previewTargetId = selectedLayer?.screenId ?? singleScreen?.id ?? null
+
+  const getFormatDesc = (format: SingleExportFormat): string => {
+    switch (format) {
+      case 'png':
+        return t('selectionBar.formatPngDesc')
+      case 'jpg':
+        return t('selectionBar.formatJpgDesc')
+      case 'pdf':
+        return isMultiSelect
+          ? t('selectionBar.formatPdfDescMulti')
+          : t('selectionBar.formatPdfDescSingle')
+      case 'svg':
+        return t('selectionBar.formatSvgDesc')
+      case 'html':
+        return t('selectionBar.formatHtmlDesc')
+    }
+  }
 
   return (
     <div
@@ -90,46 +141,59 @@ export const SelectionBar = memo(function SelectionBar({
           className="uf-sel-btn is-primary"
           disabled={!onExportReadyMockup || isExporting}
           title={t('selectionBar.readyMockupHint')}
-          onClick={onExportReadyMockup}
+          onClick={() => {
+            setFormatMenuOpen(false)
+            onExportReadyMockup?.()
+          }}
         >
           <CubePackageIcon size={13} />
           <span>{t('selectionBar.readyMockup')}</span>
         </button>
 
-        {canSingleExport && (
-          <>
-            <button
-              type="button"
-              className="uf-sel-btn"
-              disabled={!onExportFormat || isExporting}
-              title={t('selectionBar.exportPng')}
-              onClick={() => onExportFormat?.('png')}
-            >
-              PNG
-            </button>
-            <button
-              type="button"
-              className="uf-sel-btn"
-              disabled={!onExportFormat || isExporting}
-              title={t('selectionBar.exportSvg')}
-              onClick={() => onExportFormat?.('svg')}
-            >
-              SVG
-            </button>
-          </>
-        )}
-
-        {selectedScreens.length > 0 && (
+        <div className="uf-sel-format-wrap" ref={formatMenuRef}>
           <button
             type="button"
-            className="uf-sel-btn"
-            disabled={!onOpenZipModal || isExporting}
-            title={t('selectionBar.exportZip')}
-            onClick={onOpenZipModal}
+            className={`uf-sel-btn uf-sel-format-trigger ${formatMenuOpen ? 'is-open' : ''}`}
+            disabled={!onExportFormat || isExporting}
+            title={t('selectionBar.formatMenuHint')}
+            aria-haspopup="menu"
+            aria-expanded={formatMenuOpen}
+            onClick={() => setFormatMenuOpen((prev) => !prev)}
           >
-            {t('selectionBar.zip')}
+            <Download size={12} strokeWidth={1.85} />
+            <span>{t('selectionBar.formatMenu')}</span>
+            <ChevronDown
+              size={12}
+              strokeWidth={1.85}
+              className={`uf-sel-format-chevron ${formatMenuOpen ? 'is-open' : ''}`}
+            />
           </button>
-        )}
+
+          {formatMenuOpen && (
+            <div className="uf-sel-format-menu" role="menu">
+              {FORMAT_OPTIONS.map((item) => (
+                <button
+                  key={item.format}
+                  type="button"
+                  className="uf-sel-format-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setFormatMenuOpen(false)
+                    onExportFormat?.(item.format)
+                  }}
+                >
+                  <span className="uf-sel-format-ext">{item.label}</span>
+                  <span className="uf-sel-format-desc">{getFormatDesc(item.format)}</span>
+                </button>
+              ))}
+              {isMultiSelect && (
+                <div className="uf-sel-format-hint">
+                  {t('selectionBar.formatFolderHint', { count: selectedScreens.length })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
 
         {previewTargetId && (
           <>
