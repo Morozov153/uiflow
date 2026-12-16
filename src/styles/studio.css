@@ -2630,10 +2630,6 @@ html.is-theme-switching .uf-sliding-thumb.is-animated {
   pointer-events: none;
 }
 
-.uf-artboard-headers-layer.is-interacting .uf-artboard-head-screen {
-  will-change: transform;
-}
-
 .uf-artboard-head-screen {
   position: absolute;
   left: 0;

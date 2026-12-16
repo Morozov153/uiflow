@@ -230,28 +230,21 @@ export function InfiniteCanvas({
     (cam: CameraState, interactive: boolean, forceZoomText = false) => {
       const world = worldRef.current
       if (world) {
-        if (interactive) {
-          world.classList.add('is-interacting')
-          world.style.transform = `translate3d(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px, 0) scale(${cam.zoom})`
-        } else {
-          world.classList.remove('is-interacting')
-          world.style.transform = `translate(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px) scale(${cam.zoom})`
-        }
+        world.classList.toggle('is-interacting', interactive)
+        world.style.transform = `translate(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px) scale(${cam.zoom})`
       }
 
       const grid = gridLayerRef.current
       if (grid) {
-        if (!interactive) {
-          const step = computeGridStep(cam.zoom)
-          if (Math.abs(step - lastGridStepRef.current) > 0.01) {
-            lastGridStepRef.current = step
-            grid.style.backgroundSize = `${step.toFixed(2)}px ${step.toFixed(2)}px`
-          }
+        const step = Math.max(14, Math.round(computeGridStep(cam.zoom)))
+        if (step !== lastGridStepRef.current) {
+          lastGridStepRef.current = step
+          grid.style.backgroundSize = `${step}px ${step}px`
         }
-        const appliedStep = lastGridStepRef.current || computeGridStep(cam.zoom)
-        const modX = (((cam.x % appliedStep) + appliedStep) % appliedStep) - appliedStep
-        const modY = (((cam.y % appliedStep) + appliedStep) % appliedStep) - appliedStep
-        grid.style.transform = `translate3d(${modX.toFixed(2)}px, ${modY.toFixed(2)}px, 0)`
+        const appliedStep = lastGridStepRef.current || step
+        const modX = Math.round((((cam.x % appliedStep) + appliedStep) % appliedStep) - appliedStep)
+        const modY = Math.round((((cam.y % appliedStep) + appliedStep) % appliedStep) - appliedStep)
+        grid.style.transform = `translate3d(${modX}px, ${modY}px, 0)`
       }
 
       const headersLayer = headersLayerRef.current
@@ -268,7 +261,7 @@ export function InfiniteCanvas({
           if (!pos) continue
           const sx = pos.x * cam.zoom + cam.x
           const sy = pos.y * cam.zoom + cam.y
-          el.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy - 24)}px, 0)`
+          el.style.transform = `translate(${Math.round(sx)}px, ${Math.round(sy - 24)}px)`
         }
       }
 
@@ -1185,13 +1178,13 @@ export function InfiniteCanvas({
   )
 
   const gridStyle = useMemo(() => {
-    const step = computeGridStep(camera.zoom)
+    const step = Math.max(14, Math.round(computeGridStep(camera.zoom)))
     lastGridStepRef.current = step
-    const modX = (((camera.x % step) + step) % step) - step
-    const modY = (((camera.y % step) + step) % step) - step
+    const modX = Math.round((((camera.x % step) + step) % step) - step)
+    const modY = Math.round((((camera.y % step) + step) % step) - step)
     return {
-      backgroundSize: `${step.toFixed(2)}px ${step.toFixed(2)}px`,
-      transform: `translate3d(${modX.toFixed(2)}px, ${modY.toFixed(2)}px, 0)`,
+      backgroundSize: `${step}px ${step}px`,
+      transform: `translate3d(${modX}px, ${modY}px, 0)`,
     }
   }, [camera.x, camera.y, camera.zoom])
 

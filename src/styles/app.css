@@ -636,7 +636,7 @@ button {
   inset: -64px;
   pointer-events: none;
   z-index: 0;
-  background-image: radial-gradient(var(--bg-canvas-dot) 1px, transparent 1px);
+  background-image: radial-gradient(circle, var(--bg-canvas-dot) 1px, transparent 1.35px);
   will-change: transform;
   contain: strict;
 }
@@ -671,7 +671,6 @@ button {
 }
 
 .canvas-world.is-interacting {
-  will-change: transform;
   pointer-events: none;
 }
 

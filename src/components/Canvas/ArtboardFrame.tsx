@@ -105,7 +105,7 @@ export const ArtboardScreenHeader = memo(function ArtboardScreenHeader({
       }`}
       data-head-screen-id={screen.id}
       style={{
-        transform: `translate3d(${Math.round(screenX)}px, ${Math.round(screenY - 24)}px, 0)`,
+        transform: `translate(${Math.round(screenX)}px, ${Math.round(screenY - 24)}px)`,
         maxWidth: `${Math.round(maxWidth)}px`,
       }}
       onMouseDown={(event) => onHeaderMouseDown(event, screen)}
