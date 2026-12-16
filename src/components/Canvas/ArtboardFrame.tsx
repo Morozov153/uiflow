@@ -103,9 +103,9 @@ export const ArtboardScreenHeader = memo(function ArtboardScreenHeader({
       className={`uf-artboard-head-screen ${isSelected ? 'is-selected' : ''} ${
         isHovered ? 'is-hovered' : ''
       }`}
+      data-head-screen-id={screen.id}
       style={{
-        left: `${Math.round(screenX)}px`,
-        top: `${Math.round(screenY - 24)}px`,
+        transform: `translate3d(${Math.round(screenX)}px, ${Math.round(screenY - 24)}px, 0)`,
         maxWidth: `${Math.round(maxWidth)}px`,
       }}
       onMouseDown={(event) => onHeaderMouseDown(event, screen)}

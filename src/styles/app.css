@@ -628,8 +628,17 @@ button {
   height: 100%;
   overflow: hidden;
   background-color: var(--bg-canvas);
-  background-image: radial-gradient(var(--bg-canvas-dot) 1px, transparent 1px);
   cursor: default;
+}
+
+.canvas-grid-layer {
+  position: absolute;
+  inset: -64px;
+  pointer-events: none;
+  z-index: 0;
+  background-image: radial-gradient(var(--bg-canvas-dot) 1px, transparent 1px);
+  will-change: transform;
+  contain: strict;
 }
 
 .canvas-viewport.is-space-pan {
@@ -657,11 +666,13 @@ button {
   position: absolute;
   top: 0;
   left: 0;
+  z-index: 1;
   transform-origin: 0 0;
 }
 
 .canvas-world.is-interacting {
   will-change: transform;
+  pointer-events: none;
 }
 
 .artboard-root {
@@ -722,6 +733,7 @@ button {
   border-radius: 2px;
   overflow: hidden;
   box-shadow: var(--shadow-md);
+  contain: layout style;
 }
 
 .artboard-iframe {
@@ -731,6 +743,7 @@ button {
   pointer-events: none;
   opacity: 0;
   transition: opacity 120ms ease;
+  contain: strict;
 }
 
 .artboard-iframe.is-loaded {

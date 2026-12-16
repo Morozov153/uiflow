@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FileCode2, Sparkles } from 'lucide-react'
 import { useI18n } from '../../i18n'
 import {
@@ -98,6 +98,13 @@ interface DragArtboardSession {
   moved: boolean
 }
 
+function computeGridStep(zoom: number): number {
+  let step = 24 * zoom
+  while (step < 14) step *= 2
+  while (step > 48) step /= 2
+  return step
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
   const tag = target.tagName
@@ -153,6 +160,10 @@ export function InfiniteCanvas({
 }: InfiniteCanvasProps) {
   const { t } = useI18n()
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const worldRef = useRef<HTMLDivElement | null>(null)
+  const gridLayerRef = useRef<HTMLDivElement | null>(null)
+  const headersLayerRef = useRef<HTMLDivElement | null>(null)
+  const zoomValueRef = useRef<HTMLButtonElement | null>(null)
   const [viewportSize, setViewportSize] = useState({ width: 1200, height: 800 })
   const [camera, setCamera] = useState<CameraState>({ x: 64, y: 64, zoom: 0.75 })
   const [hoveredScreenId, setHoveredScreenId] = useState<string | null>(null)
@@ -168,7 +179,6 @@ export function InfiniteCanvas({
   const [pendingDeleteIds, setPendingDeleteIds] = useState<string[] | null>(null)
 
   const cameraRef = useRef(camera)
-  cameraRef.current = camera
   const layoutRef = useRef(layout)
   layoutRef.current = layout
   const dragPositionsRef = useRef(dragPositions)
@@ -188,6 +198,17 @@ export function InfiniteCanvas({
   const fittedPageKeyRef = useRef<string>('')
   const pendingCameraRef = useRef<CameraState | null>(null)
   const cameraRafRef = useRef<number>(0)
+  const zoomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isDomInteractingRef = useRef<boolean>(false)
+  const lastGridStepRef = useRef<number>(computeGridStep(0.75))
+  const lastZoomPercentRef = useRef<number>(75)
+  const lastZoomTextTsRef = useRef<number>(0)
+  const viewportRectRef = useRef<{ left: number; top: number; width: number; height: number }>({
+    left: 0,
+    top: 0,
+    width: 1200,
+    height: 800,
+  })
   const pendingDragRef = useRef<{
     positions: Record<string, ArtboardPosition>
     guides: SnapGuide[]
@@ -204,41 +225,150 @@ export function InfiniteCanvas({
     setLintPopover({ screenId, x, y })
   }, [])
 
+  const applyCameraToDom = useCallback(
+    (cam: CameraState, interactive: boolean, forceZoomText = false) => {
+      const world = worldRef.current
+      if (world) {
+        if (interactive) {
+          world.classList.add('is-interacting')
+          world.style.transform = `translate3d(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px, 0) scale(${cam.zoom})`
+        } else {
+          world.classList.remove('is-interacting')
+          world.style.transform = `translate(${cam.x.toFixed(2)}px, ${cam.y.toFixed(2)}px) scale(${cam.zoom})`
+        }
+      }
+
+      const grid = gridLayerRef.current
+      if (grid) {
+        if (!interactive) {
+          const step = computeGridStep(cam.zoom)
+          if (Math.abs(step - lastGridStepRef.current) > 0.01) {
+            lastGridStepRef.current = step
+            grid.style.backgroundSize = `${step.toFixed(2)}px ${step.toFixed(2)}px`
+          }
+        }
+        const appliedStep = lastGridStepRef.current || computeGridStep(cam.zoom)
+        const modX = (((cam.x % appliedStep) + appliedStep) % appliedStep) - appliedStep
+        const modY = (((cam.y % appliedStep) + appliedStep) % appliedStep) - appliedStep
+        grid.style.transform = `translate3d(${modX.toFixed(2)}px, ${modY.toFixed(2)}px, 0)`
+      }
+
+      const headersLayer = headersLayerRef.current
+      if (headersLayer) {
+        headersLayer.classList.toggle('is-interacting', interactive)
+        const positions = dragPositionsRef.current
+        const curLayout = layoutRef.current
+        const children = headersLayer.children
+        for (let i = 0; i < children.length; i += 1) {
+          const el = children[i] as HTMLElement
+          const id = el.dataset.headScreenId
+          if (!id) continue
+          const pos = positions?.[id] ?? curLayout[id]
+          if (!pos) continue
+          const sx = pos.x * cam.zoom + cam.x
+          const sy = pos.y * cam.zoom + cam.y
+          el.style.transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy - 24)}px, 0)`
+        }
+      }
+
+      const zoomBtn = zoomValueRef.current
+      if (zoomBtn) {
+        const pct = Math.round(cam.zoom * 100)
+        const now = performance.now()
+        const shouldUpdate =
+          !interactive ||
+          forceZoomText ||
+          (pct !== lastZoomPercentRef.current && now - lastZoomTextTsRef.current >= 60)
+        if (shouldUpdate) {
+          lastZoomPercentRef.current = pct
+          lastZoomTextTsRef.current = now
+          zoomBtn.textContent = `${pct}%`
+        }
+      }
+    },
+    [],
+  )
+
+  const settleCameraToReact = useCallback(() => {
+    if (zoomSettleTimerRef.current) {
+      clearTimeout(zoomSettleTimerRef.current)
+      zoomSettleTimerRef.current = null
+    }
+    if (cameraRafRef.current) {
+      cancelAnimationFrame(cameraRafRef.current)
+      cameraRafRef.current = 0
+    }
+    const finalCam = pendingCameraRef.current ?? cameraRef.current
+    pendingCameraRef.current = null
+    cameraRef.current = finalCam
+    isDomInteractingRef.current = false
+    applyCameraToDom(finalCam, false)
+    setCamera(finalCam)
+  }, [applyCameraToDom])
+
   const commitCameraNow = useCallback(
     (next: CameraState | ((prev: CameraState) => CameraState)) => {
+      if (zoomSettleTimerRef.current) {
+        clearTimeout(zoomSettleTimerRef.current)
+        zoomSettleTimerRef.current = null
+      }
       if (cameraRafRef.current) {
         cancelAnimationFrame(cameraRafRef.current)
         cameraRafRef.current = 0
       }
       pendingCameraRef.current = null
-      setCamera((prev) => {
-        const resolved = typeof next === 'function' ? next(prev) : next
-        cameraRef.current = resolved
-        return resolved
-      })
+      isDomInteractingRef.current = false
+      const resolved = typeof next === 'function' ? next(cameraRef.current) : next
+      cameraRef.current = resolved
+      applyCameraToDom(resolved, false)
+      setCamera(resolved)
     },
-    [],
+    [applyCameraToDom],
   )
 
-  const scheduleCameraUpdate = useCallback((updater: (prev: CameraState) => CameraState) => {
-    const base = pendingCameraRef.current ?? cameraRef.current
-    const next = updater(base)
-    pendingCameraRef.current = next
-    cameraRef.current = next
-    if (!cameraRafRef.current) {
-      cameraRafRef.current = requestAnimationFrame(() => {
-        cameraRafRef.current = 0
-        const committed = pendingCameraRef.current
-        pendingCameraRef.current = null
-        if (committed) {
-          setCamera(committed)
-        }
-      })
+  const scheduleCameraUpdate = useCallback(
+    (updater: (prev: CameraState) => CameraState, autoSettleMs = 0) => {
+      const base = pendingCameraRef.current ?? cameraRef.current
+      const next = updater(base)
+      pendingCameraRef.current = next
+      cameraRef.current = next
+      isDomInteractingRef.current = true
+      if (!cameraRafRef.current) {
+        cameraRafRef.current = requestAnimationFrame(() => {
+          cameraRafRef.current = 0
+          const committed = pendingCameraRef.current
+          if (committed) {
+            applyCameraToDom(committed, true)
+          }
+        })
+      }
+      if (zoomSettleTimerRef.current) {
+        clearTimeout(zoomSettleTimerRef.current)
+        zoomSettleTimerRef.current = null
+      }
+      if (autoSettleMs > 0) {
+        zoomSettleTimerRef.current = setTimeout(() => {
+          zoomSettleTimerRef.current = null
+          settleCameraToReact()
+        }, autoSettleMs)
+      }
+    },
+    [applyCameraToDom, settleCameraToReact],
+  )
+
+  // Keep DOM transform/grid/headers synced if a background React re-render happens mid-gesture
+  useLayoutEffect(() => {
+    if (isDomInteractingRef.current) {
+      applyCameraToDom(cameraRef.current, true, true)
     }
-  }, [])
+  })
 
   useEffect(() => {
     return () => {
+      if (zoomSettleTimerRef.current) {
+        clearTimeout(zoomSettleTimerRef.current)
+        zoomSettleTimerRef.current = null
+      }
       if (cameraRafRef.current) {
         cancelAnimationFrame(cameraRafRef.current)
         cameraRafRef.current = 0
@@ -305,6 +435,12 @@ export function InfiniteCanvas({
     const applySize = () => {
       const rect = el.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0) {
+        viewportRectRef.current = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        }
         setViewportSize((prev) =>
           Math.abs(prev.width - rect.width) < 0.5 && Math.abs(prev.height - rect.height) < 0.5
             ? prev
@@ -497,7 +633,14 @@ export function InfiniteCanvas({
 
     const handleWheel = (event: WheelEvent) => {
       event.preventDefault()
-      const rect = el.getBoundingClientRect()
+      // Refresh viewport rect only once at the start of a new gesture (avoids forced reflow mid-zoom)
+      if (!isDomInteractingRef.current) {
+        const r = el.getBoundingClientRect()
+        if (r.width > 0 && r.height > 0) {
+          viewportRectRef.current = { left: r.left, top: r.top, width: r.width, height: r.height }
+        }
+      }
+      const rect = viewportRectRef.current
       const cursor = {
         x: event.clientX - rect.left,
         y: event.clientY - rect.top,
@@ -506,17 +649,24 @@ export function InfiniteCanvas({
       if (!event.ctrlKey && Math.abs(event.deltaX) > 0 && event.deltaMode === 0) {
         const dx = event.deltaX
         const dy = event.deltaY
-        scheduleCameraUpdate((prev) => ({
-          ...prev,
-          x: prev.x - dx,
-          y: prev.y - dy,
-        }))
+        scheduleCameraUpdate(
+          (prev) => ({
+            ...prev,
+            x: prev.x - dx,
+            y: prev.y - dy,
+          }),
+          220,
+        )
         return
       }
 
-      const intensity = event.ctrlKey ? 0.008 : 0.0014
-      const factor = Math.exp(-event.deltaY * intensity)
-      scheduleCameraUpdate((prev) => zoomAroundPoint(prev, prev.zoom * factor, cursor))
+      // Distinguish trackpad pinch (ctrlKey + small pixel delta) from mouse Ctrl+wheel (large discrete delta)
+      const isTrackpadPinch =
+        event.ctrlKey && event.deltaMode === 0 && Math.abs(event.deltaY) < 50
+      const clampedDelta = Math.max(-180, Math.min(180, event.deltaY))
+      const intensity = isTrackpadPinch ? 0.008 : 0.0014
+      const factor = Math.exp(-clampedDelta * intensity)
+      scheduleCameraUpdate((prev) => zoomAroundPoint(prev, prev.zoom * factor, cursor), 220)
     }
 
     el.addEventListener('wheel', handleWheel, { passive: false })
@@ -735,7 +885,9 @@ export function InfiniteCanvas({
               y: prevCam.y + vy,
             }
             cameraRef.current = nextCam
-            setCamera(nextCam)
+            pendingCameraRef.current = nextCam
+            isDomInteractingRef.current = true
+            applyCameraToDom(nextCam, true)
             const payload = computeMarqueePayload(nextCam, vpRect.width, vpRect.height)
             pendingMarqueeRef.current = null
             applyMarqueePayload(payload)
@@ -751,6 +903,9 @@ export function InfiniteCanvas({
       if (pan) {
         panSessionRef.current = null
         setIsPanning(false)
+        if (pan.moved || isDomInteractingRef.current) {
+          settleCameraToReact()
+        }
 
         if (pan.button === 2 && !pan.moved) {
           if (pan.targetScreenId && !selectedIdsRef.current.includes(pan.targetScreenId)) {
@@ -816,6 +971,9 @@ export function InfiniteCanvas({
           }
         }
         setMarqueeRect(null)
+        if (isDomInteractingRef.current) {
+          settleCameraToReact()
+        }
         if (!marquee.moved && !finalAdditive) {
           onClearLayerSelection()
           if (selectedIdsRef.current.length > 0) {
@@ -835,6 +993,13 @@ export function InfiniteCanvas({
         pendingMarqueeRef.current = null
         setMarqueeRect(null)
       }
+      if (panSessionRef.current) {
+        panSessionRef.current = null
+        setIsPanning(false)
+      }
+      if (isDomInteractingRef.current) {
+        settleCameraToReact()
+      }
     }
 
     window.addEventListener('mousemove', handleMouseMove)
@@ -845,7 +1010,14 @@ export function InfiniteCanvas({
       window.removeEventListener('mouseup', handleMouseUp)
       window.removeEventListener('blur', handleBlur)
     }
-  }, [onClearLayerSelection, onLayoutChange, onSelectedIdsChange, scheduleCameraUpdate])
+  }, [
+    applyCameraToDom,
+    onClearLayerSelection,
+    onLayoutChange,
+    onSelectedIdsChange,
+    scheduleCameraUpdate,
+    settleCameraToReact,
+  ])
 
   const startPan = useCallback(
     (event: React.MouseEvent, targetScreenId: string | null) => {
@@ -1011,15 +1183,26 @@ export function InfiniteCanvas({
     [onDeepSelectLayer],
   )
 
-  const gridStep = useMemo(() => {
-    let step = 24 * camera.zoom
-    while (step < 14) step *= 2
-    while (step > 48) step /= 2
-    return step
-  }, [camera.zoom])
+  const gridStyle = useMemo(() => {
+    const step = computeGridStep(camera.zoom)
+    lastGridStepRef.current = step
+    const modX = (((camera.x % step) + step) % step) - step
+    const modY = (((camera.y % step) + step) % step) - step
+    return {
+      backgroundSize: `${step.toFixed(2)}px ${step.toFixed(2)}px`,
+      transform: `translate3d(${modX.toFixed(2)}px, ${modY.toFixed(2)}px, 0)`,
+    }
+  }, [camera.x, camera.y, camera.zoom])
+
+  const handleFitAll = useCallback(() => fitView(false), [fitView])
+  const handleTidySelection = useCallback(() => handleTidyUp(true), [handleTidyUp])
+  const handleTidyContextual = useCallback(
+    () => handleTidyUp(selectedIdsRef.current.length > 1),
+    [handleTidyUp],
+  )
 
   const screenRectsMeta = useMemo(() => {
-    const MAX_KEEP_ALIVE_FRAMES = 20
+    const MAX_KEEP_ALIVE_FRAMES = 48
     const viewCenterX = viewportSize.width / 2
     const viewCenterY = viewportSize.height / 2
 
@@ -1111,13 +1294,11 @@ export function InfiniteCanvas({
     <div
       ref={viewportRef}
       className={`canvas-viewport ${cursorClass}`}
-      style={{
-        backgroundSize: `${gridStep}px ${gridStep}px`,
-        backgroundPosition: `${camera.x}px ${camera.y}px`,
-      }}
       onMouseDown={handleViewportMouseDown}
       onContextMenu={(event) => event.preventDefault()}
     >
+      <div ref={gridLayerRef} className="canvas-grid-layer" style={gridStyle} aria-hidden="true" />
+
       {screens.length === 0 ? (
         <div className="canvas-empty-wrap" onMouseDown={(event) => event.stopPropagation()}>
           <div className="empty-page-card">
@@ -1141,6 +1322,7 @@ export function InfiniteCanvas({
       ) : (
         <>
           <div
+            ref={worldRef}
             className={`canvas-world ${isPanning || isDraggingArtboard || marqueeRect ? 'is-interacting' : ''}`}
             style={{
               transform: `translate(${camera.x.toFixed(2)}px, ${camera.y.toFixed(2)}px) scale(${camera.zoom})`,
@@ -1204,7 +1386,7 @@ export function InfiniteCanvas({
             )}
           </div>
 
-          <div className="uf-artboard-headers-layer">
+          <div ref={headersLayerRef} className="uf-artboard-headers-layer">
             {screenRectsMeta.map((item) => {
               if (!item.visible) return null
               const headerTop = item.screenY - 24
@@ -1272,19 +1454,20 @@ export function InfiniteCanvas({
         onOpenZipModal={onOpenZipModal}
         onOpenPreview={onOpenPreview}
         onOpenHistory={onOpenHistory}
-        onTidySelection={() => handleTidyUp(true)}
+        onTidySelection={handleTidySelection}
       />
 
       <div onMouseDown={(event) => event.stopPropagation()}>
         <ZoomControls
           zoom={camera.zoom}
+          zoomValueRef={zoomValueRef}
           selectionStyle={selectionStyle}
           hasSelection={selectedIds.length > 1}
           onZoomIn={handleZoomIn}
           onZoomOut={handleZoomOut}
           onSetZoom={zoomAtCenter}
-          onFitView={() => fitView(false)}
-          onTidyUp={() => handleTidyUp(selectedIds.length > 1)}
+          onFitView={handleFitAll}
+          onTidyUp={handleTidyContextual}
         />
       </div>
 

@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { useI18n } from '../../i18n'
 import type { ScreenInfo, SelectedLayerRef } from '../../shared/types'
 import {
@@ -22,7 +23,7 @@ interface SelectionBarProps {
   onTidySelection: () => void
 }
 
-export function SelectionBar({
+export const SelectionBar = memo(function SelectionBar({
   selectedScreens,
   selectedLayer,
   isExporting = false,
@@ -172,4 +173,4 @@ export function SelectionBar({
       </div>
     </div>
   )
-}
+})

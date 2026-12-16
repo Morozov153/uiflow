@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState, type RefObject } from 'react'
 import { useI18n } from '../../i18n'
 import type { SelectionStyle } from '../../shared/types'
 import {
@@ -11,6 +11,7 @@ import {
 
 interface ZoomControlsProps {
   zoom: number
+  zoomValueRef?: RefObject<HTMLButtonElement | null>
   selectionStyle: SelectionStyle
   hasSelection: boolean
   onZoomIn: () => void
@@ -20,8 +21,9 @@ interface ZoomControlsProps {
   onTidyUp: () => void
 }
 
-export function ZoomControls({
+export const ZoomControls = memo(function ZoomControls({
   zoom,
+  zoomValueRef,
   selectionStyle,
   hasSelection,
   onZoomIn,
@@ -79,7 +81,7 @@ export function ZoomControls({
             <li>
               <span className="help-desc">{t('canvas.help.multiDesc')}</span>
               <span className="help-key">
-                {selectionStyle === 'windows' ? 'Ctrl + Click' : 'Shift + Click'}
+                {selectionStyle === 'windows' ? 'Ctrl + Click' : 'Ctrl / Shift + Click'}
               </span>
             </li>
             <li>
@@ -127,6 +129,7 @@ export function ZoomControls({
           />
         ) : (
           <button
+            ref={zoomValueRef}
             type="button"
             className="uf-zoom-val"
             title={t('canvas.zoomInputHint')}
@@ -181,4 +184,4 @@ export function ZoomControls({
       </div>
     </div>
   )
-}
+})
